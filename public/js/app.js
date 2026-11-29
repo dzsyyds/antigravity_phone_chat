@@ -373,7 +373,7 @@ async function fetchAppState() {
         if (data.mode && data.mode !== 'Unknown') {
             currentMode = data.mode;
             const isReview = /审查|review|plan/i.test(data.mode);
-            modeText.textContent = isReview ? '审查模式' : '极速 (Turbo)';
+            modeText.textContent = isReview ? '审查' : '极速';
             modeBtn.classList.toggle('active', isReview);
         }
 
@@ -792,12 +792,19 @@ async function loadSnapshot(forceBottom = false) {
             overrideTag.id = 'ag-mobile-overrides';
             overrideTag.textContent = `/* --- MOBILE DARK MODE OVERRIDES --- */
 :root {
-    --bg-app: #07070a;
-    --text-main: #f8fafc;
-    --text-muted: #94a3b8;
-    --border-color: rgba(255,255,255,0.1);
+    --bg-app: #0C0E14;
+    --bg-surface: #141720;
+    --text-main: #EEF0F6;
+    --text-muted: rgba(218, 224, 242, 0.56);
+    --border-color: rgba(255, 255, 255, 0.08);
     --overview-panel-reserve: 0px !important;
     --conversation-nav-reserve: 0px !important;
+}
+
+html, body {
+    background: #0C0E14 !important;
+    background-color: #0C0E14 !important;
+    color: #EEF0F6 !important;
 }
 
 [data-testid="autoscroll-viewport"], #conversation, #chat, #cascade {
@@ -841,7 +848,7 @@ async function loadSnapshot(forceBottom = false) {
 }
 
 #conversation a, #chat a, #cascade a, [data-testid="autoscroll-viewport"] a {
-    color: #818cf8 !important;
+    color: #7C8CFF !important;
     text-decoration: underline;
     word-break: break-all;
 }
@@ -868,17 +875,17 @@ img[src^="/c:"], img[src^="/C:"], img[src*="AppData"] {
 :not(pre) > code {
     padding: 1px 5px !important;
     border-radius: 5px !important;
-    background-color: rgba(99, 102, 241, 0.14) !important;
-    color: #c7d2fe !important;
+    background-color: rgba(124, 140, 255, 0.14) !important;
+    color: #C7D0FF !important;
     font-size: 0.84em !important;
     font-family: 'JetBrains Mono', monospace !important;
 }
 
 pre, code, .monaco-editor-background, [class*="terminal"] {
-    background-color: #111420 !important;
-    color: #e2e8f0 !important;
+    background-color: #141720 !important;
+    color: #EEF0F6 !important;
     font-family: 'JetBrains Mono', monospace !important;
-    border-radius: 10px;
+    border-radius: 12px;
     border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
@@ -1148,6 +1155,80 @@ function addMobileCopyButtons(scope = chatContent) {
         toolbar.appendChild(copyBtn);
         pre.appendChild(toolbar);
     });
+
+    enhanceChatNodes(scope);
+}
+
+const expandedPromptHashes = new Set();
+
+function enhanceChatNodes(scope = chatContent) {
+    if (!scope || !scope.querySelectorAll) return;
+
+    // 1) Long user prompt auto-collapse (>5 lines) with preserve-across-patch toggle
+    const userContents = scope.querySelectorAll('[data-testid="user-message-content"]');
+    userContents.forEach((contentEl) => {
+        contentEl.classList.remove('max-h-[9em]');
+        const bubble = contentEl.closest('[data-testid="user-message-bubble"]') || contentEl.parentElement;
+        if (!bubble) return;
+
+        const rawText = (contentEl.textContent || '').trim();
+        const lineCount = rawText.split(/\r?\n/).length;
+        const isLong = lineCount > 5 || rawText.length > 180 || contentEl.scrollHeight > 118;
+        const existingBtn = bubble.querySelector('.ag-expand-toggle');
+
+        if (!isLong) {
+            contentEl.classList.remove('ag-msg-collapsed');
+            if (existingBtn) existingBtn.remove();
+            return;
+        }
+
+        const key = `${rawText.length}:${rawText.slice(0, 48)}`;
+        const isExpanded = expandedPromptHashes.has(key);
+        contentEl.classList.toggle('ag-msg-collapsed', !isExpanded);
+
+        if (!existingBtn) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'ag-expand-toggle';
+            btn.textContent = isExpanded ? '收起' : '展开全文';
+            btn.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (expandedPromptHashes.has(key)) {
+                    expandedPromptHashes.delete(key);
+                    contentEl.classList.add('ag-msg-collapsed');
+                    btn.textContent = '展开全文';
+                } else {
+                    expandedPromptHashes.add(key);
+                    contentEl.classList.remove('ag-msg-collapsed');
+                    btn.textContent = '收起';
+                }
+            });
+            bubble.appendChild(btn);
+        } else {
+            existingBtn.textContent = isExpanded ? '收起' : '展开全文';
+        }
+    });
+
+    // 2) Thinking / Worked-for capsule live breathing detection
+    const thoughtPills = scope.querySelectorAll('[data-testid="worked-for-collapsible"]');
+    thoughtPills.forEach((btn) => {
+        const txt = (btn.textContent || '').trim();
+        const isRunning = /\bThinking\b|\bWorking\b|思考中|处理中/i.test(txt) && !/\bWorked for\b|\bThought for\b|\d+s\b/i.test(txt);
+        btn.classList.toggle('ag-thinking-live', isRunning);
+    });
+
+    // 3) Step checklist visual differentiation inside turn-cards-container
+    const stepRows = scope.querySelectorAll('[data-testid="turn-cards-container"] li, [data-testid="turn-cards-container"] [role="listitem"]');
+    stepRows.forEach((row) => {
+        row.classList.remove('ag-step-done', 'ag-step-active', 'ag-step-pending');
+        const txt = (row.textContent || '').trim();
+        const hasCheck = Boolean(row.querySelector('svg[data-icon="check"], .text-emerald-500, .text-green-500')) || /^[✓✔☑]/.test(txt);
+        const isCurrent = Boolean(row.querySelector('.animate-spin, .animate-pulse')) || /进行中|running|in progress/i.test(txt);
+        if (hasCheck) row.classList.add('ag-step-done');
+        else if (isCurrent) row.classList.add('ag-step-active');
+        else row.classList.add('ag-step-pending');
+    });
 }
 
 function openCodeModal(code, title = '代码全屏预览') {
@@ -1257,7 +1338,7 @@ let enterToSend = localStorage.getItem(ENTER_MODE_KEY) !== 'false';
 
 function applyEnterModeUI() {
     if (enterModeBtn) {
-        enterModeBtn.textContent = enterToSend ? '回车:发送' : '回车:换行';
+        enterModeBtn.textContent = enterToSend ? '回车发送' : '回车换行';
         enterModeBtn.classList.toggle('active', !enterToSend);
     }
     messageInput.setAttribute('enterkeyhint', enterToSend ? 'send' : 'enter');
@@ -1957,15 +2038,15 @@ modeBtn.addEventListener('click', () => {
             if (data.success) {
                 currentMode = mode;
                 const nextReview = mode.includes('审查');
-                modeText.textContent = nextReview ? '审查模式' : '极速 (Turbo)';
+                modeText.textContent = nextReview ? '审查' : '极速';
                 modeBtn.classList.toggle('active', nextReview);
-                showToast(`已切换至 ${modeText.textContent}`, 'success');
+                showToast(`已切换至 ${nextReview ? '审查模式' : '极速 (Turbo)'}`, 'success');
             } else {
                 showToast('切换失败: ' + (data.error || '未知错误'), 'error');
-                modeText.textContent = isReview ? '审查模式' : '极速 (Turbo)';
+                modeText.textContent = isReview ? '审查' : '极速';
             }
         } catch (e) {
-            modeText.textContent = isReview ? '审查模式' : '极速 (Turbo)';
+            modeText.textContent = isReview ? '审查' : '极速';
             showToast('模式切换请求失败', 'error');
         }
     });
@@ -2345,6 +2426,11 @@ function updateQuotaChip(groups) {
         if (quotaBtn) {
             quotaBtn.classList.remove('good', 'warn', 'low');
             quotaBtn.classList.add(minPct < 20 ? 'low' : (minPct < 50 ? 'warn' : 'good'));
+        }
+        const cpDot = document.getElementById('controlPanelDot');
+        if (cpDot) {
+            cpDot.classList.remove('good', 'warn', 'low');
+            cpDot.classList.add(minPct < 20 ? 'low' : (minPct < 50 ? 'warn' : 'good'));
         }
     }
 }
@@ -3586,8 +3672,6 @@ if (wakePrefEnabled) {
 // --- P0-3: Custom Prompt Snippets ---
 const SNIPPETS_KEY = 'ag_custom_snippets_v1';
 const DEFAULT_SNIPPETS = [
-    { label: '/ 命令', content: '/', mode: 'insert' },
-    { label: '@ 文件', content: '@', mode: 'insert' },
     { label: '继续执行', content: '请继续执行下一步任务', mode: 'send' },
     { label: '修复报错', content: '请分析并修复刚才的报错', mode: 'send' },
     { label: '总结进度', content: '请总结当前完成情况与后续计划', mode: 'send' },
@@ -3613,11 +3697,9 @@ function saveCustomSnippets(list) {
 
 function renderSnippetsBar() {
     if (!quickActionsBar) return;
-    const enterBtnNode = document.getElementById('enterModeBtn');
     const snippets = loadCustomSnippets();
 
     quickActionsBar.innerHTML = '';
-    if (enterBtnNode) quickActionsBar.appendChild(enterBtnNode);
 
     snippets.forEach(item => {
         const btn = document.createElement('button');
@@ -3951,3 +4033,88 @@ if (filesSearchInput) {
 renderSnippetsBar();
 syncNotifyBadgeState();
 fetchQueue();
+
+
+// ============================================================
+// Control Center Popover & Unified Floating Dock Glue
+// ============================================================
+(() => {
+    const controlPanelBtn = document.getElementById('controlPanelBtn');
+    const controlPopover = document.getElementById('controlPopover');
+    const controlPopoverBackdrop = document.getElementById('controlPopoverBackdrop');
+
+    function setControlPopover(open) {
+        if (!controlPopover || !controlPopoverBackdrop || !controlPanelBtn) return;
+        const next = Boolean(open);
+        controlPopover.classList.toggle('show', next);
+        controlPopoverBackdrop.classList.toggle('show', next);
+        controlPopover.setAttribute('aria-hidden', next ? 'false' : 'true');
+        controlPanelBtn.setAttribute('aria-expanded', next ? 'true' : 'false');
+    }
+
+    if (controlPanelBtn) {
+        controlPanelBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            haptic(8);
+            const isOpen = controlPopover?.classList.contains('show');
+            setControlPopover(!isOpen);
+        });
+    }
+
+    if (controlPopoverBackdrop) {
+        controlPopoverBackdrop.addEventListener('click', () => setControlPopover(false));
+    }
+
+    if (controlPopover) {
+        // Auto-close popover when opening a secondary modal/drawer (keep toggle switches open)
+        const modalOpenerIds = [
+            'quotaBtn', 'historyBtn', 'fullTranscriptBtn', 'windowBtn',
+            'filesBtn', 'gitDiffBtn', 'liveVoiceBtn', 'notifyBtn', 'qrPairBtn'
+        ];
+        modalOpenerIds.forEach((id) => {
+            document.getElementById(id)?.addEventListener('click', () => setControlPopover(false));
+        });
+    }
+
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && controlPopover?.classList.contains('show')) {
+            setControlPopover(false);
+        }
+    });
+
+    // Unified Input Dock bottom-left toolbar controls (/, @, collapse quick tags)
+    const QUICK_COLLAPSED_KEY = 'ag_quick_chips_collapsed';
+    const quickActionsRow = document.getElementById('quickActionsRow');
+    const toggleQuickChipsBtn = document.getElementById('toggleQuickChipsBtn');
+
+    function applyQuickChipsCollapsed(collapsed) {
+        if (quickActionsRow) quickActionsRow.classList.toggle('collapsed', collapsed);
+        if (toggleQuickChipsBtn) toggleQuickChipsBtn.classList.toggle('active', !collapsed);
+        setTimeout(() => { if (typeof updateFabOffset === 'function') updateFabOffset(); }, 200);
+    }
+
+    const initCollapsed = localStorage.getItem(QUICK_COLLAPSED_KEY) === 'true';
+    applyQuickChipsCollapsed(initCollapsed);
+
+    if (toggleQuickChipsBtn) {
+        toggleQuickChipsBtn.addEventListener('mousedown', (e) => e.preventDefault());
+        toggleQuickChipsBtn.addEventListener('click', () => {
+            haptic(8);
+            const next = !(quickActionsRow?.classList.contains('collapsed'));
+            try { localStorage.setItem(QUICK_COLLAPSED_KEY, String(next)); } catch {}
+            applyQuickChipsCollapsed(next);
+        });
+    }
+
+    ['insertSlashBtn', 'insertAtBtn'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.addEventListener('mousedown', (e) => e.preventDefault());
+        el.addEventListener('click', () => {
+            const val = el.getAttribute('data-insert') || '';
+            if (val && typeof insertTextAtCursor === 'function') insertTextAtCursor(val);
+        });
+    });
+
+    if (typeof updateFabOffset === 'function') updateFabOffset();
+})();
