@@ -1591,6 +1591,11 @@ textarea::-webkit-scrollbar {
     transition: all 0.18s;
 }
 
+.history-card.active {
+    background: rgba(124, 140, 255, 0.12);
+    border-color: rgba(124, 140, 255, 0.36);
+}
+
 .history-card:active {
     background: var(--bg-input);
     transform: scale(0.97);
@@ -1615,8 +1620,17 @@ textarea::-webkit-scrollbar {
     min-width: 0;
 }
 
+.history-card-title-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
 .history-card-title {
     display: block;
+    flex: 1;
+    min-width: 0;
     font-size: 14px;
     font-weight: 600;
     color: var(--text-main);
@@ -1624,6 +1638,17 @@ textarea::-webkit-scrollbar {
     overflow: hidden;
     text-overflow: ellipsis;
     line-height: 1.35;
+}
+
+.history-card-badge {
+    flex-shrink: 0;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+    color: #c7d2fe;
+    background: rgba(124, 140, 255, 0.22);
+    border: 1px solid rgba(124, 140, 255, 0.35);
 }
 
 .history-card-meta {
@@ -2719,4 +2744,57 @@ body.keyboard-open textarea {
     display: flex;
     gap: 6px;
     justify-content: flex-end;
+}
+
+/* === Optimistic User Message Bubble === */
+.optimistic-msg-row {
+    display: flex;
+    justify-content: flex-end;
+    padding: 8px 4px 12px;
+    animation: optimisticFadeIn 0.16s ease-out;
+}
+
+.optimistic-msg-bubble {
+    max-width: 78%;
+    padding: 10px 14px 8px;
+    border-radius: 18px 18px 6px 18px;
+    background: rgba(124, 140, 255, 0.14);
+    border: 1px solid rgba(124, 140, 255, 0.28);
+    color: #eef0f6;
+    font-size: 14px;
+    line-height: 1.55;
+    word-break: break-word;
+}
+
+.optimistic-msg-status {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 5px;
+    margin-top: 5px;
+    font-size: 11px;
+    color: rgba(218, 224, 242, 0.6);
+}
+
+.optimistic-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #7c8cff;
+    animation: optimisticPulse 1s ease-in-out infinite;
+}
+
+.optimistic-msg-row.sent .optimistic-dot {
+    background: #34d399;
+    animation: none;
+}
+
+@keyframes optimisticFadeIn {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes optimisticPulse {
+    0%, 100% { opacity: 0.4; transform: scale(0.85); }
+    50% { opacity: 1; transform: scale(1.1); }
 }

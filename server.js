@@ -51,6 +51,10 @@ let cachedModelsAt = 0;
 let cachedQuota = null;
 let cachedQuotaAt = 0;
 let isUiMenuBusy = false;
+let sendPriorityCount = 0;
+let pausePollingUntil = 0;
+let lastGoodEditorContextId = null;
+const nodeSleep = (ms) => new Promise(r => setTimeout(r, ms));
 let activeWss = null;
 const pairTokens = new Map();
 const promptQueue = [];
@@ -685,137 +689,144 @@ async function captureSnapshot(cdp) {
 }
 
 // Inject message into Antigravity
-async function injectMessage(cdp, text) {
-    // Use JSON.stringify for robust escaping (handles ", \, newlines, backticks, unicode, etc.)
-    const safeText = JSON.stringify(text);
+async function injectMessage(cdp, text, opts = {}) {
+    const tStart = performance.now();
+    const skipSubmit = Boolean(opts.skipSubmit);
+    const timings = {
+        cdpMs: Number((opts.cdpReadyMs || 0).toFixed(1)),
+        focusMs: 0,
+        writeMs: 0,
+        submitMs: 0,
+        totalMs: 0
+    };
 
-    const PREPARE_EXPR = `(async () => {
+    // Pure synchronous JS inside renderer — NEVER use setTimeout() in page context
+    // because background/unfocused Chromium windows throttle page timers to 1000ms!
+    const FOCUS_AND_PREPARE_EXPR = `(() => {
         const cancel = document.querySelector('[data-testid="input-cancel-button"], button[aria-label*="取消"], [data-tooltip-id="input-send-button-cancel-tooltip"]');
-        if (cancel && cancel.offsetParent !== null) return { ok:false, reason:"busy" };
+        if (cancel && cancel.offsetParent !== null) return { ok: false, reason: "busy" };
 
         const editors = [...document.querySelectorAll('[contenteditable="true"], [data-lexical-editor="true"], [data-lexical-editor], textarea, #conversation [contenteditable="true"]')]
             .filter(el => el.offsetParent !== null);
         const editor = editors.at(-1);
-        if (!editor) return { ok:false, error:"editor_not_found" };
-
-        const textToInsert = ${safeText};
+        if (!editor) return { ok: false, error: "editor_not_found" };
 
         editor.focus();
-        if ((editor.innerText || '').trim().length > 0) {
+        let needsKeyClear = false;
+        if ((editor.innerText || editor.value || '').trim().length > 0) {
             try {
-                const sel = window.getSelection();
-                const range = document.createRange();
-                range.selectNodeContents(editor);
-                sel.removeAllRanges();
-                sel.addRange(range);
+                if (editor.tagName === 'TEXTAREA') {
+                    editor.select();
+                } else {
+                    const sel = window.getSelection();
+                    const range = document.createRange();
+                    range.selectNodeContents(editor);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                }
+                document.execCommand?.("selectAll", false, null);
+                document.execCommand?.("delete", false, null);
             } catch {}
-            document.execCommand?.("selectAll", false, null);
-            document.execCommand?.("delete", false, null);
-            await new Promise(r => setTimeout(r, 30));
+            needsKeyClear = (editor.innerText || editor.value || '').trim().length > 0;
         }
+        return { ok: true, needsKeyClear };
+    })()`;
 
-        let inserted = false;
-        if ((editor.innerText || '').trim().length === 0) {
-            try { inserted = !!document.execCommand?.("insertText", false, textToInsert); } catch {}
-        }
-        if (!inserted || !(editor.innerText || '').trim()) {
-            return {
-                ok: false,
-                needsCdpFallback: true,
-                editorHasText: !!(editor.innerText || '').trim(),
-                submitFound: false,
-                submitDisabled: true
-            };
-        }
-
-        const findSendBtn = () =>
+    const TRY_CLICK_SEND_EXPR = `(() => {
+        const submit =
             document.querySelector('[data-testid="send-button"]') ||
             document.querySelector('button[aria-label="发送消息"]') ||
             document.querySelector('button[aria-label*="发送"]') ||
             document.querySelector("svg.lucide-arrow-right")?.closest("button") ||
             document.querySelector("button[aria-label*='Send'], button[aria-label*='send'], button[type='submit']") ||
             document.querySelector("button:has(svg.lucide-arrow-up), button:has(svg.lucide-corner-down-left)");
-
-        // Poll up to 450ms for Lexical/React to enable the send button
-        let submit = null;
-        for (let i = 0; i < 9; i++) {
-            await new Promise(r => setTimeout(r, 50));
-            submit = findSendBtn();
-            if (submit && !submit.disabled && submit.getAttribute('aria-disabled') !== 'true') {
-                submit.click();
-                return { ok:true, method:"click_submit", attempt:i };
-            }
+        if (submit && !submit.disabled && submit.getAttribute('aria-disabled') !== 'true') {
+            submit.click();
+            return { ok: true, method: "cdp_insert_click_submit" };
         }
-
-        return {
-            ok: false,
-            needsCdpFallback: true,
-            editorHasText: !!(editor.innerText || '').trim(),
-            submitFound: !!submit,
-            submitDisabled: submit ? (submit.disabled || submit.getAttribute('aria-disabled') === 'true') : null
-        };
+        return { ok: false, found: !!submit };
     })()`;
 
-    const CLICK_OR_ENTER_EXPR = `(async () => {
-        const findSendBtn = () =>
-            document.querySelector('[data-testid="send-button"]') ||
-            document.querySelector('button[aria-label="发送消息"]') ||
-            document.querySelector('button[aria-label*="发送"]') ||
-            document.querySelector("svg.lucide-arrow-right")?.closest("button") ||
-            document.querySelector("button[aria-label*='Send'], button[aria-label*='send'], button[type='submit']");
-        for (let i = 0; i < 6; i++) {
-            await new Promise(r => setTimeout(r, 50));
-            const submit = findSendBtn();
-            if (submit && !submit.disabled && submit.getAttribute('aria-disabled') !== 'true') {
-                submit.click();
-                return { ok:true, method:"cdp_click_submit" };
-            }
+    // Order contexts so cached editor context is tried first (avoids probing irrelevant contexts)
+    const orderedContexts = [...(cdp.contexts || [])];
+    if (lastGoodEditorContextId !== null) {
+        const idx = orderedContexts.findIndex(c => c.id === lastGoodEditorContextId);
+        if (idx > 0) {
+            const [hit] = orderedContexts.splice(idx, 1);
+            orderedContexts.unshift(hit);
         }
-        return { ok:false };
-    })()`;
+    }
 
     let lastVal = null;
-    for (const ctx of cdp.contexts) {
+    for (const ctx of orderedContexts) {
         try {
-            const result = await cdp.call("Runtime.evaluate", {
-                expression: PREPARE_EXPR,
+            // 1. Focus & clear editor (synchronous, 0 page timers)
+            const tFocus0 = performance.now();
+            const prepRes = await cdp.call("Runtime.evaluate", {
+                expression: FOCUS_AND_PREPARE_EXPR,
                 returnByValue: true,
-                awaitPromise: true,
                 contextId: ctx.id
             });
-
-            const val = result.result?.value;
+            const val = prepRes.result?.value;
             if (!val) continue;
             lastVal = val;
 
-            if (val.ok || val.reason === "busy") {
-                return val;
+            if (val.reason === "busy") {
+                timings.focusMs = Number((performance.now() - tFocus0).toFixed(1));
+                timings.totalMs = Number((performance.now() - tStart).toFixed(1));
+                return { ...val, timings };
+            }
+            if (!val.ok) continue;
+
+            lastGoodEditorContextId = ctx.id;
+
+            if (val.needsKeyClear) {
+                await cdp.call("Input.dispatchKeyEvent", { type: "keyDown", modifiers: 2, key: "a", code: "KeyA", windowsVirtualKeyCode: 65, commands: ["selectAll"] }).catch(() => {});
+                await cdp.call("Input.dispatchKeyEvent", { type: "keyUp", modifiers: 2, key: "a", code: "KeyA", windowsVirtualKeyCode: 65 }).catch(() => {});
+                await cdp.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, commands: ["deleteBackward"] }).catch(() => {});
+                await cdp.call("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 }).catch(() => {});
+            }
+            timings.focusMs = Number((performance.now() - tFocus0).toFixed(1));
+
+            // 2. Single-shot native CDP Input.insertText (handles both short & 300+ char prompts in a few ms)
+            const tWrite0 = performance.now();
+            await cdp.call("Input.insertText", { text });
+            timings.writeMs = Number((performance.now() - tWrite0).toFixed(1));
+
+            // 3. Submit using Node-side micro-waits (never throttled by Electron background window!)
+            const tSub0 = performance.now();
+            if (skipSubmit) {
+                timings.submitMs = 0;
+                timings.totalMs = Number((performance.now() - tStart).toFixed(1));
+                return { ok: true, method: "dry_run_insert_only", timings };
             }
 
-            if (val.needsCdpFallback) {
-                // Use native CDP Input APIs if Lexical still had text or didn't pick up synthetic DOM insert
-                await cdp.call("Input.dispatchKeyEvent", { type: "keyDown", modifiers: 2, key: "a", code: "KeyA", windowsVirtualKeyCode: 65 }).catch(() => {});
-                await cdp.call("Input.dispatchKeyEvent", { type: "keyUp", modifiers: 2, key: "a", code: "KeyA", windowsVirtualKeyCode: 65 }).catch(() => {});
-                await cdp.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 }).catch(() => {});
-                await cdp.call("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 }).catch(() => {});
-                await cdp.call("Input.insertText", { text }).catch(() => {});
-                const retry = await cdp.call("Runtime.evaluate", {
-                    expression: CLICK_OR_ENTER_EXPR,
+            // Try immediate click first, then at most 3 tiny Node-side waits (20ms each) for React to enable Send
+            for (let attempt = 0; attempt < 4; attempt++) {
+                if (attempt > 0) await nodeSleep(20);
+                const clickRes = await cdp.call("Runtime.evaluate", {
+                    expression: TRY_CLICK_SEND_EXPR,
                     returnByValue: true,
-                    awaitPromise: true,
                     contextId: ctx.id
                 });
-                if (retry.result?.value?.ok) return retry.result.value;
-
-                // Final fallback: real Enter key via CDP Input.dispatchKeyEvent
-                await cdp.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }).catch(() => {});
-                await cdp.call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }).catch(() => {});
-                return { ok: true, method: "cdp_enter_keypress" };
+                if (clickRes.result?.value?.ok) {
+                    timings.submitMs = Number((performance.now() - tSub0).toFixed(1));
+                    timings.totalMs = Number((performance.now() - tStart).toFixed(1));
+                    return { ok: true, method: clickRes.result.value.method, attempt, timings };
+                }
             }
+
+            // Fast fallback: native CDP Enter keypress
+            await cdp.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }).catch(() => {});
+            await cdp.call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }).catch(() => {});
+            timings.submitMs = Number((performance.now() - tSub0).toFixed(1));
+            timings.totalMs = Number((performance.now() - tStart).toFixed(1));
+            return { ok: true, method: "cdp_insert_enter", timings };
         } catch (e) { }
     }
 
-    return lastVal || { ok: false, reason: "no_context" };
+    timings.totalMs = Number((performance.now() - tStart).toFixed(1));
+    return { ...(lastVal || { ok: false, reason: "no_context" }), timings };
 }
 
 // Set functionality mode (Fast/Turbo vs Planning/Review)
@@ -2074,6 +2085,12 @@ async function startPolling(wss) {
             return;
         }
 
+        // Yield immediately to high-priority user message sends (never block /send behind heavy DOM capture)
+        if (sendPriorityCount > 0 || Date.now() < pausePollingUntil) {
+            setTimeout(poll, 120);
+            return;
+        }
+
         try {
             const snapshot = await captureSnapshot(cdpConnection);
             if (snapshot && !snapshot.error) {
@@ -2134,7 +2151,7 @@ async function startPolling(wss) {
 
         // Lightweight app-state monitoring (~2.5s) for adaptive interval, keep-awake, offline webhooks & prompt queue drain
         const nowTs = Date.now();
-        if (cdpConnection && !isUiMenuBusy && (nowTs - lastAppStatePollAt >= 2400)) {
+        if (cdpConnection && !isUiMenuBusy && sendPriorityCount === 0 && nowTs >= pausePollingUntil && (nowTs - lastAppStatePollAt >= 2400)) {
             lastAppStatePollAt = nowTs;
             try {
                 const st = await getAppState(cdpConnection);
@@ -2469,8 +2486,9 @@ async function createServer() {
         res.json(result);
     });
 
-    // Send message
+    // Send message (high-priority preemption + per-stage latency telemetry + immediate HTTP response)
     app.post('/send', async (req, res) => {
+        const tReq = performance.now();
         const { message } = req.body;
 
         if (!message) {
@@ -2481,13 +2499,33 @@ async function createServer() {
             return res.status(503).json({ error: 'CDP not connected' });
         }
 
-        const result = await injectMessage(cdpConnection, message);
+        const cdpReadyMs = Number((performance.now() - tReq).toFixed(1));
+        sendPriorityCount++;
+        pausePollingUntil = Date.now() + 900;
 
-        // Always return 200 - the message usually goes through even if CDP reports issues
-        // The client will refresh and see if the message appeared
+        let result;
+        try {
+            result = await injectMessage(cdpConnection, message, { cdpReadyMs });
+        } finally {
+            sendPriorityCount = Math.max(0, sendPriorityCount - 1);
+            // Release polling shortly after send completes so the new user bubble is captured promptly
+            pausePollingUntil = Date.now() + 120;
+        }
+
+        const responseMs = Number((performance.now() - tReq).toFixed(1));
+        const timings = {
+            ...(result.timings || {}),
+            cdpMs: cdpReadyMs,
+            responseMs
+        };
+
+        console.log(`⚡ [SEND] len=${message.length} ok=${result.ok !== false} method=${result.method || 'attempted'} | cdp=${timings.cdpMs}ms focus=${timings.focusMs ?? 0}ms write=${timings.writeMs ?? 0}ms submit=${timings.submitMs ?? 0}ms resp=${timings.responseMs}ms`);
+
+        // Return immediately after submit — never block HTTP response on DOM snapshot capture
         res.json({
             success: result.ok !== false,
             method: result.method || 'attempted',
+            timings,
             details: result
         });
     });
@@ -2974,20 +3012,120 @@ async function main() {
             res.json(result);
         });
 
-        // Get Chat History - Directly from Antigravity Brain on disk (100% reliable)
-        app.get('/chat-history', (req, res) => {
+        // Fast sidebar reader for Antigravity 2.36+ (reads live <a href="/c/<id>"> links in ~15ms, zero clicking)
+        async function getSidebarChatHistory(cdp) {
+            if (!cdp || !Array.isArray(cdp.contexts) || cdp.contexts.length === 0) return [];
+            const EXP = `(() => {
+                try {
+                    const links = Array.from(document.querySelectorAll('a[href*="/c/"]'));
+                    if (links.length === 0) return [];
+                    const currentPath = location.pathname || '';
+                    const seen = new Set();
+                    const items = [];
+                    for (const a of links) {
+                        const href = a.getAttribute('href') || '';
+                        const match = href.match(/\\/c\\/([0-9a-f-]{8,})/i);
+                        if (!match) continue;
+                        const convId = match[1];
+                        if (seen.has(convId)) continue;
+                        seen.add(convId);
+                        const row = a.closest('li, [role="listitem"], [data-testid*="conversation"], div.group') || a.parentElement;
+                        const lines = (row ? row.innerText : a.innerText || '')
+                            .trim()
+                            .split(/\\n+/)
+                            .map(s => s.trim())
+                            .filter(Boolean);
+                        const title = lines[0] || a.getAttribute('aria-label') || a.getAttribute('title') || ('会话 ' + convId.slice(0, 8));
+                        const meta = lines.slice(1).join(' · ');
+                        items.push({
+                            id: convId,
+                            href,
+                            title: title.slice(0, 80),
+                            meta,
+                            active: currentPath.includes(convId)
+                        });
+                    }
+                    return items;
+                } catch (e) {
+                    return [];
+                }
+            })()`;
+
+            for (const ctx of cdp.contexts) {
+                try {
+                    const r = await cdp.call('Runtime.evaluate', {
+                        expression: EXP,
+                        returnByValue: true,
+                        contextId: ctx.id
+                    });
+                    if (Array.isArray(r.result?.value) && r.result.value.length > 0) {
+                        return r.result.value;
+                    }
+                } catch (e) {}
+            }
+            return [];
+        }
+
+        // Instant SPA click on sidebar <a href="/c/<id>"> (avoids full Page.navigate reload & CDP context drop)
+        async function clickSidebarConversation(cdp, convId) {
+            if (!cdp || !Array.isArray(cdp.contexts) || cdp.contexts.length === 0) return { clicked: false };
+            const safeId = JSON.stringify(convId);
+            const EXP = `(() => {
+                try {
+                    const targetId = ${safeId};
+                    if ((location.pathname || '').includes(targetId)) {
+                        return { clicked: true, alreadyActive: true };
+                    }
+                    const links = Array.from(document.querySelectorAll('a[href*="/c/"]'));
+                    const link = links.find(a => (a.getAttribute('href') || '').includes('/c/' + targetId));
+                    if (!link) return { clicked: false, reason: 'link_not_in_sidebar' };
+                    link.scrollIntoView({ block: 'nearest' });
+                    link.click();
+                    return { clicked: true, alreadyActive: false, href: link.getAttribute('href') };
+                } catch (e) {
+                    return { clicked: false, error: e.message };
+                }
+            })()`;
+
+            for (const ctx of cdp.contexts) {
+                try {
+                    const r = await cdp.call('Runtime.evaluate', {
+                        expression: EXP,
+                        returnByValue: true,
+                        contextId: ctx.id
+                    });
+                    if (r.result?.value?.clicked) return r.result.value;
+                } catch (e) {}
+            }
+            return { clicked: false };
+        }
+
+        // Read only first 8KB of transcript.jsonl to avoid blocking event loop on multi-MB logs
+        function readTitleSnippetFast(filePath) {
+            let fd = null;
+            try {
+                fd = fs.openSync(filePath, 'r');
+                const buf = Buffer.alloc(8192);
+                const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+                if (bytesRead <= 0) return '';
+                const text = buf.toString('utf8', 0, bytesRead);
+                const match = text.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
+                if (match) return match[1].trim().replace(/\s+/g, ' ').substring(0, 60);
+            } catch (e) {
+            } finally {
+                if (fd !== null) { try { fs.closeSync(fd); } catch (e) {} }
+            }
+            return '';
+        }
+
+        // Get Chat History - Fast sidebar-first (Antigravity 2.36+) with lightweight disk fallback
+        app.get('/chat-history', async (req, res) => {
             try {
                 const homedir = os.homedir();
                 const brainDir = join(homedir, '.gemini', 'antigravity', 'brain');
-                if (!fs.existsSync(brainDir)) {
-                    return res.json({ success: true, chats: [] });
-                }
-
-                const folders = fs.readdirSync(brainDir, { withFileTypes: true })
-                    .filter(d => d.isDirectory() && d.name !== 'tempmediaStorage');
-
                 const nowMs = Date.now();
                 const formatTimeAgo = (ms) => {
+                    if (!ms) return '';
                     const diffSec = Math.max(0, Math.floor((nowMs - ms) / 1000));
                     if (diffSec < 60) return '刚刚';
                     const diffMin = Math.floor(diffSec / 60);
@@ -3000,56 +3138,82 @@ async function main() {
                     const d = new Date(ms);
                     return `${d.getMonth() + 1}月${d.getDate()}日`;
                 };
+                const formatDateStr = (ms) => {
+                    if (!ms) return '';
+                    const date = new Date(ms);
+                    return `${date.getMonth() + 1}月${date.getDate()}日 ${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
+                };
+                const formatSidebarMeta = (meta) => {
+                    if (!meta) return '';
+                    const m = meta.match(/^(\d+)\s*([smhd])$/i);
+                    if (!m) return meta;
+                    const n = m[1];
+                    const u = m[2].toLowerCase();
+                    if (u === 's') return `${n}秒前`;
+                    if (u === 'm') return `${n}分钟前`;
+                    if (u === 'h') return `${n}小时前`;
+                    if (u === 'd') return `${n}天前`;
+                    return meta;
+                };
+
+                // 1. Primary path: live Antigravity 2.36+ sidebar links (~15ms, exact UI titles & active state)
+                const sidebarItems = cdpConnection ? await getSidebarChatHistory(cdpConnection) : [];
+                if (sidebarItems.length > 0) {
+                    const chats = sidebarItems.map((item) => {
+                        let mtime = 0;
+                        try {
+                            const tPath = join(brainDir, item.id, '.system_generated', 'logs', 'transcript.jsonl');
+                            if (fs.existsSync(tPath)) mtime = fs.statSync(tPath).mtimeMs;
+                            else if (fs.existsSync(join(brainDir, item.id))) mtime = fs.statSync(join(brainDir, item.id)).mtimeMs;
+                        } catch (e) {}
+                        return {
+                            id: item.id,
+                            title: item.title,
+                            active: !!item.active,
+                            time: mtime,
+                            timeStr: formatDateStr(mtime),
+                            timeAgo: formatSidebarMeta(item.meta) || formatTimeAgo(mtime),
+                            source: 'sidebar'
+                        };
+                    });
+                    return res.json({ success: true, source: 'sidebar', chats });
+                }
+
+                // 2. Fallback path: fast disk scan (stat + 8KB header peek, never read whole multi-MB logs)
+                if (!fs.existsSync(brainDir)) {
+                    return res.json({ success: true, source: 'disk', chats: [] });
+                }
+
+                const folders = fs.readdirSync(brainDir, { withFileTypes: true })
+                    .filter(d => d.isDirectory() && d.name !== 'tempmediaStorage');
 
                 const chats = [];
                 for (const f of folders) {
                     const convId = f.name;
                     const tPath = join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
-                    let title = '';
                     let mtime = 0;
                     try {
-                        if (fs.existsSync(tPath)) {
-                            mtime = fs.statSync(tPath).mtimeMs;
-                        } else {
-                            mtime = fs.statSync(join(brainDir, convId)).mtimeMs;
-                        }
+                        if (fs.existsSync(tPath)) mtime = fs.statSync(tPath).mtimeMs;
+                        else mtime = fs.statSync(join(brainDir, convId)).mtimeMs;
                     } catch (e) {}
-
-                    if (fs.existsSync(tPath)) {
-                        try {
-                            const content = fs.readFileSync(tPath, 'utf8');
-                            const lines = content.split('\n').filter(Boolean);
-                            for (const line of lines.slice(0, 10)) {
-                                const obj = JSON.parse(line);
-                                if (obj.content && obj.type === 'USER_INPUT') {
-                                    const match = obj.content.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
-                                    if (match) {
-                                        title = match[1].trim().replace(/\s+/g, ' ').substring(0, 60);
-                                        break;
-                                    }
-                                }
-                            }
-                        } catch (e) {}
-                    }
-
-                    if (!title) {
-                        title = `会话 ${convId.substring(0, 8)}`;
-                    }
-
-                    const date = new Date(mtime);
-                    const timeStr = `${date.getMonth() + 1}月${date.getDate()}日 ${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
-
-                    chats.push({
-                        id: convId,
-                        title: title,
-                        time: mtime,
-                        timeStr: timeStr,
-                        timeAgo: formatTimeAgo(mtime)
-                    });
+                    chats.push({ id: convId, tPath, time: mtime });
                 }
 
                 chats.sort((a, b) => b.time - a.time);
-                res.json({ success: true, chats: chats.slice(0, 30) });
+                const topChats = chats.slice(0, 30).map((c) => {
+                    const title = (fs.existsSync(c.tPath) ? readTitleSnippetFast(c.tPath) : '') || `会话 ${c.id.substring(0, 8)}`;
+                    return {
+                        id: c.id,
+                        title,
+                        active: false,
+                        time: c.time,
+                        timeStr: formatDateStr(c.time),
+                        timeAgo: formatTimeAgo(c.time),
+                        source: 'disk'
+                    };
+                });
+
+                res.json({ success: true, source: 'disk', chats: topChats });
             } catch (err) {
                 console.error('chat-history error:', err);
                 res.json({ error: '读取历史会话失败: ' + err.message, chats: [] });
@@ -3082,7 +3246,7 @@ async function main() {
             return projectQuery ? `${origin}/c/${convId}?${projectQuery}` : `${origin}/c/${convId}`;
         }
 
-        // Select a Chat - Navigates Antigravity 2.0 to that conversation
+        // Select a Chat - Prefers instant SPA sidebar click (no full page reload), falls back to Page.navigate
         app.post('/select-chat', async (req, res) => {
             const { title, id } = req.body;
             let convId = id || title;
@@ -3090,28 +3254,45 @@ async function main() {
             
             try {
                 const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+                if (!uuidRegex.test(convId) && cdpConnection) {
+                    const sidebarItems = await getSidebarChatHistory(cdpConnection);
+                    const matched = sidebarItems.find(item => item.title === title || item.title.includes(title));
+                    if (matched) convId = matched.id;
+                }
+
                 if (!uuidRegex.test(convId)) {
                     const homedir = os.homedir();
                     const brainDir = join(homedir, '.gemini', 'antigravity', 'brain');
-                    const folders = fs.readdirSync(brainDir, { withFileTypes: true }).filter(d => d.isDirectory() && d.name !== 'tempmediaStorage');
-                    for (const f of folders) {
-                        const tPath = join(brainDir, f.name, '.system_generated', 'logs', 'transcript.jsonl');
-                        if (fs.existsSync(tPath)) {
-                            const content = fs.readFileSync(tPath, 'utf8');
-                            if (content.includes(title)) {
-                                convId = f.name;
-                                break;
+                    if (fs.existsSync(brainDir)) {
+                        const folders = fs.readdirSync(brainDir, { withFileTypes: true }).filter(d => d.isDirectory() && d.name !== 'tempmediaStorage');
+                        for (const f of folders) {
+                            const tPath = join(brainDir, f.name, '.system_generated', 'logs', 'transcript.jsonl');
+                            if (fs.existsSync(tPath)) {
+                                const snippet = readTitleSnippetFast(tPath);
+                                if (snippet && snippet.includes(title)) {
+                                    convId = f.name;
+                                    break;
+                                }
                             }
                         }
                     }
                 }
 
                 if (cdpConnection) {
-                    console.log(`[SELECT_CHAT] Navigating to conversation: ${convId}`);
+                    // 1. Primary path: instant client-side SPA click on sidebar <a href="/c/<id>">
+                    const clickRes = await clickSidebarConversation(cdpConnection, convId);
+                    if (clickRes.clicked) {
+                        const method = clickRes.alreadyActive ? 'already_active' : 'sidebar_spa_click';
+                        console.log(`[SELECT_CHAT] ${method}: ${convId}`);
+                        return res.json({ success: true, id: convId, method });
+                    }
+
+                    // 2. Fallback path: full URL navigation for older conversations not in sidebar
+                    console.log(`[SELECT_CHAT] Fallback Page.navigate to conversation: ${convId}`);
                     const targetUrl = await buildConversationUrl(cdpConnection, convId);
                     if (!targetUrl) return res.status(503).json({ error: 'Unable to determine active Antigravity page origin' });
                     cdpConnection.call("Page.navigate", { url: targetUrl }).catch(() => {});
-                    return res.json({ success: true, id: convId });
+                    return res.json({ success: true, id: convId, method: 'page_navigate' });
                 }
                 res.status(503).json({ error: 'CDP disconnected' });
             } catch (err) {

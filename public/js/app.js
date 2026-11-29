@@ -1034,6 +1034,7 @@ th, td {
         if (data.html) {
             cachedHtmlHash = data.htmlHash || '';
             patchChatHtml(data.html);
+            if (typeof clearOptimisticMessages === 'function') clearOptimisticMessages();
             if (typeof syncOlderHistoryBanner === 'function') syncOlderHistoryBanner();
         }
 
@@ -1491,6 +1492,39 @@ if (removeAttachmentBtn) {
     });
 }
 
+// --- Optimistic User Message Bubble (zero-wait send feedback) ---
+function appendOptimisticMessage(text) {
+    if (!chatContent || !text) return null;
+    clearOptimisticMessages();
+    const row = document.createElement('div');
+    row.className = 'optimistic-msg-row';
+    const safeHtml = escapeHtml(text).replace(/\n/g, '<br>');
+    row.innerHTML = `
+        <div class="optimistic-msg-bubble">
+            <div class="optimistic-msg-text">${safeHtml}</div>
+            <div class="optimistic-msg-status"><span class="optimistic-dot"></span><span class="optimistic-label">发送中…</span></div>
+        </div>
+    `;
+    chatContent.appendChild(row);
+    userIsScrolling = false;
+    userScrollLockUntil = 0;
+    scrollToBottomBtn.classList.remove('show');
+    scrollToBottom(false);
+    return row;
+}
+
+function updateOptimisticMessageStatus(row, label, isDone) {
+    if (!row || !row.isConnected) return;
+    const lbl = row.querySelector('.optimistic-label');
+    if (lbl) lbl.textContent = label;
+    if (isDone) row.classList.add('sent');
+}
+
+function clearOptimisticMessages() {
+    if (!chatContent) return;
+    chatContent.querySelectorAll('.optimistic-msg-row').forEach(el => el.remove());
+}
+
 async function sendMessage() {
     if (isSending) return;
     const message = messageInput.value.trim();
@@ -1542,6 +1576,9 @@ async function sendMessage() {
     resizeTextarea();
     saveDraft();
 
+    // Zero-wait optimistic bubble rendered immediately before network round-trip
+    const optimisticRow = (!attachment && message) ? appendOptimisticMessage(message) : null;
+
     sendBtn.disabled = true;
     sendBtn.classList.add('sending');
 
@@ -1578,25 +1615,28 @@ async function sendMessage() {
 
         if (res.ok && data.success !== false) {
             if (attachment) clearAttachment();
+            if (optimisticRow) updateOptimisticMessageStatus(optimisticRow, '已送达', true);
             const sentMsg = attachment
                 ? (data.autoSent === false ? '图片已附加到桌面输入框，请输入文字后发送' : '图片已发送至桌面端')
-                : '指令已发送至桌面端';
-            showToast(sentMsg, 'success', attachment && data.autoSent === false ? 2400 : 1500);
+                : '已发送';
+            showToast(sentMsg, 'success', attachment && data.autoSent === false ? 2400 : 1200);
             userIsScrolling = false;
             userScrollLockUntil = 0;
             scrollToBottomBtn.classList.remove('show');
             messageInput.blur();
-            setTimeout(() => loadSnapshot(true), 300);
-            setTimeout(() => loadSnapshot(true), 900);
-            setTimeout(() => loadSnapshot(true), 1700);
-            setTimeout(fetchAppState, 1100);
+            setTimeout(() => loadSnapshot(true), 220);
+            setTimeout(() => loadSnapshot(true), 700);
+            setTimeout(() => loadSnapshot(true), 1500);
+            setTimeout(fetchAppState, 900);
             return;
         } else if (data.details?.reason === 'busy') {
+            clearOptimisticMessages();
             messageInput.value = prevDraft;
             resizeTextarea();
             saveDraft();
             showToast('智能体正在生成回复中，请稍候或先点“停止”', 'info', 2600);
         } else {
+            clearOptimisticMessages();
             messageInput.value = prevDraft;
             resizeTextarea();
             saveDraft();
@@ -1608,6 +1648,7 @@ async function sendMessage() {
         setTimeout(fetchAppState, 1100);
     } catch (e) {
         console.error('Send error:', e);
+        clearOptimisticMessages();
         messageInput.value = prevDraft;
         resizeTextarea();
         saveDraft();
@@ -1828,15 +1869,20 @@ function renderHistoryCards(chats) {
 
     chats.forEach(chat => {
         const safeTitle = chat.title.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        const activeClass = chat.active ? ' active' : '';
+        const activeBadge = chat.active ? '<span class="history-card-badge">当前</span>' : '';
         html += `
-            <div class="history-card" data-id="${chat.id}" data-title="${safeTitle}">
+            <div class="history-card${activeClass}" data-id="${chat.id}" data-title="${safeTitle}">
                 <div class="history-card-icon">
                     <svg viewBox="0 0 24 24" width="19" height="19" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
                     </svg>
                 </div>
                 <div class="history-card-content">
-                    <span class="history-card-title">${escapeHtml(chat.title)}</span>
+                    <div class="history-card-title-row">
+                        <span class="history-card-title">${escapeHtml(chat.title)}</span>
+                        ${activeBadge}
+                    </div>
                     <div class="history-card-meta">
                         ${chat.timeAgo ? `<span class="history-card-ago">${escapeHtml(chat.timeAgo)}</span>` : ''}
                         ${chat.timeStr ? `<span>${escapeHtml(chat.timeStr)}</span>` : ''}
@@ -1918,6 +1964,7 @@ historyBtn.addEventListener('click', showChatHistory);
 // --- Select Chat from History ---
 async function selectChat(idOrTitle) {
     haptic(12);
+    const prevHtml = chatContent.innerHTML;
     chatContent.innerHTML = '<div class="loading-state"><div class="loading-spinner"></div><p>正在切换桌面端对话...</p></div>';
 
     try {
@@ -1929,21 +1976,36 @@ async function selectChat(idOrTitle) {
         const data = await res.json();
 
         if (data.success) {
+            if (data.method === 'already_active') {
+                chatContent.innerHTML = prevHtml;
+                showToast('当前已在该会话', 'info', 1200);
+                loadSnapshot();
+                return;
+            }
             cachedHtmlHash = '';
             hasRenderedFirstSnapshot = false;
-            showToast('已切换会话，正在同步内容', 'info', 1600);
-            let attempts = 0;
-            const poll = setInterval(async () => {
-                await loadSnapshot();
-                if (attempts === 1 || attempts === 3) fetchAppState();
-                attempts++;
-                if (attempts > 8) clearInterval(poll);
-            }, 500);
+            const isFastSpa = data.method === 'sidebar_spa_click';
+            showToast(isFastSpa ? '已秒切会话' : '已切换会话，正在同步内容', 'info', 1400);
+            if (isFastSpa) {
+                setTimeout(() => { loadSnapshot(); fetchAppState(); }, 180);
+                setTimeout(() => { loadSnapshot(); }, 500);
+                setTimeout(() => { loadSnapshot(); fetchAppState(); }, 1000);
+            } else {
+                let attempts = 0;
+                const poll = setInterval(async () => {
+                    await loadSnapshot();
+                    if (attempts === 1 || attempts === 3) fetchAppState();
+                    attempts++;
+                    if (attempts > 8) clearInterval(poll);
+                }, 500);
+            }
         } else {
+            chatContent.innerHTML = prevHtml;
             showToast('切换会话失败', 'error');
             setTimeout(loadSnapshot, 500);
         }
     } catch (e) {
+        chatContent.innerHTML = prevHtml;
         setTimeout(loadSnapshot, 500);
     }
 }
