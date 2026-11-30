@@ -373,7 +373,7 @@ async function captureSnapshot(cdp) {
             const hasComposer = !!document.querySelector('[data-lexical-editor], .surface-composer, .surface-composer-card, [contenteditable="true"]');
             const isNewRootUrl = (location.pathname || '/') === '/';
             if (hasComposer || isNewRootUrl) {
-                const blankHtml = '<div data-testid="autoscroll-viewport" data-ag-new-chat="true" style="padding: 56px 16px; text-align: center; color: #94a3b8;"><div data-quotable-root="true"><div style="font-size: 16px; font-weight: 600; color: #f1f5f9; margin-bottom: 8px;">全新对话已就绪</div><div style="font-size: 13px; color: #94a3b8;">请在下方输入或语音发送第一条指令。</div></div></div>';
+                const blankHtml = '<div data-testid="autoscroll-viewport" data-ag-new-chat="true" style="padding: 16px 12px; color: #94a3b8;"><div data-quotable-root="true"><div class="ag-new-chat-card" style="display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 40vh; text-align: center; padding: 24px 16px;"><div style="font-size: 16px; font-weight: 600; color: #f1f5f9; margin-bottom: 8px;">全新对话已就绪</div><div style="font-size: 13px; color: #94a3b8;">请在下方输入或语音发送第一条指令。</div></div></div></div>';
                 const blankRules = [];
                 for (const sheet of document.styleSheets) {
                     try { for (const rule of sheet.cssRules) blankRules.push(rule.cssText); } catch (e) {}
@@ -2994,7 +2994,7 @@ async function main() {
             if (!cdpConnection) return res.status(503).json({ error: '桌面端 CDP 未连接' });
             const result = await startNewChat(cdpConnection);
             if (result?.success) {
-                const blankHtml = '<div data-testid="autoscroll-viewport" data-ag-new-chat="true" style="padding: 56px 16px; text-align: center; color: #94a3b8;"><div data-quotable-root="true"><div style="font-size: 16px; font-weight: 600; color: #f1f5f9; margin-bottom: 8px;">全新对话已就绪</div><div style="font-size: 13px; color: #94a3b8;">请在下方输入或语音发送第一条指令。</div></div></div>';
+                const blankHtml = '<div data-testid="autoscroll-viewport" data-ag-new-chat="true" style="padding: 16px 12px; color: #94a3b8;"><div data-quotable-root="true"><div class="ag-new-chat-card" style="display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 40vh; text-align: center; padding: 24px 16px;"><div style="font-size: 16px; font-weight: 600; color: #f1f5f9; margin-bottom: 8px;">全新对话已就绪</div><div style="font-size: 13px; color: #94a3b8;">请在下方输入或语音发送第一条指令。</div></div></div></div>';
                 const blankHash = hashString(blankHtml);
                 lastSnapshot = {
                     html: blankHtml,

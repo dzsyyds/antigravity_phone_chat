@@ -109,12 +109,21 @@ function haptic(ms = 12) {
     } catch (e) {}
 }
 
+const UI_ICONS = {
+    success: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="var(--success, #6EE7B7)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9 12l2 2 4-4"/></svg>',
+    error: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="var(--coral-text, #FCA5A5)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>',
+    info: '<span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--accent, #8FA2FF);flex-shrink:0;"></span>',
+    search: '<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>',
+    warn: '<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="var(--warning, #FDE68A)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
+    offline: '<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>',
+    quota: '<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>'
+};
+
 function showToast(message, type = 'info', duration = 2400) {
     if (!toastContainer) return;
     const toast = document.createElement('div');
     toast.className = `toast toast-${type}`;
-    const iconMap = { success: '✅', error: '❌', info: '✨' };
-    toast.innerHTML = `<span>${iconMap[type] || '✨'}</span><span>${escapeHtml(message)}</span>`;
+    toast.innerHTML = `<span class="toast-icon" style="display:inline-flex;align-items:center;">${UI_ICONS[type] || UI_ICONS.info}</span><span>${escapeHtml(message)}</span>`;
     toastContainer.appendChild(toast);
     setTimeout(() => {
         toast.classList.add('fade-out');
@@ -182,7 +191,7 @@ function triggerMobileAlert(title, body, type = 'success') {
     haptic([80, 40, 120]);
     playAlertTone();
     clearTimeout(titleFlashTimer);
-    document.title = `✅ ${title}`;
+    document.title = `[完成] ${title}`;
     titleFlashTimer = setTimeout(() => { document.title = BASE_DOC_TITLE; }, 5000);
     if ('Notification' in window && Notification.permission === 'granted') {
         try { new Notification(title, { body: body || '' }); } catch (e) {}
@@ -500,10 +509,11 @@ async function enableHttps() {
 
         if (data.success) {
             sslBanner.innerHTML = `
-                <span>✅ 证书已生成，重启服务后生效</span>
+                <span>证书已生成，重启服务后生效</span>
                 <button id="sslReloadBtn">刷新页面</button>
             `;
-            sslBanner.style.background = 'linear-gradient(90deg, #10b981, #059669)';
+            sslBanner.style.background = 'var(--success-bg)';
+            sslBanner.style.color = 'var(--success)';
             const reloadBtn = document.getElementById('sslReloadBtn');
             if (reloadBtn) reloadBtn.addEventListener('click', () => location.reload());
         } else {
@@ -624,24 +634,33 @@ function connectWebSocket() {
 
 function updateConnectionVisual() {
     const httpHealthy = (Date.now() - lastHttpOkAt) < 10000;
+    const offlineBanner = document.getElementById('offlineBanner');
+    const dockStopBtn = document.getElementById('dockStopBtn');
+
     if (!wsConnected && !httpHealthy) {
         statusDot.className = 'status-dot disconnected';
         statusBadge.classList.remove('busy');
         statusText.textContent = '重连中';
         if (stopBtn) stopBtn.classList.remove('is-active');
+        if (dockStopBtn) dockStopBtn.style.display = 'none';
+        if (offlineBanner) offlineBanner.style.display = 'flex';
         return;
     }
+
+    if (offlineBanner) offlineBanner.style.display = 'none';
 
     if (isAgentBusy) {
         statusDot.className = 'status-dot busy';
         statusBadge.classList.add('busy');
         statusText.textContent = '执行中';
         if (stopBtn) stopBtn.classList.add('is-active');
+        if (dockStopBtn) dockStopBtn.style.display = 'inline-flex';
     } else {
         statusDot.className = 'status-dot connected';
         statusBadge.classList.remove('busy');
         statusText.textContent = wsConnected ? '实时同步' : '在线同步';
         if (stopBtn) stopBtn.classList.remove('is-active');
+        if (dockStopBtn) dockStopBtn.style.display = 'none';
     }
 }
 
@@ -699,7 +718,10 @@ function patchChatHtml(html) {
     const liveRoot = chatContent.querySelector('[data-quotable-root="true"]');
     const nextRoot = tpl.content.querySelector('[data-quotable-root="true"]');
 
-    if (liveRoot && nextRoot) {
+    const liveIsNewChat = !!chatContent.querySelector('[data-ag-new-chat="true"]');
+    const nextIsNewChat = !!tpl.content.querySelector('[data-ag-new-chat="true"]');
+
+    if (liveRoot && nextRoot && liveIsNewChat === nextIsNewChat) {
         patchElementChildren(liveRoot, nextRoot, 0);
         return;
     }
@@ -836,10 +858,41 @@ html, body {
     position: absolute !important;
 }
 
+#conversation, #chat, #cascade,
+[data-testid="autoscroll-viewport"],
+[data-quotable-root="true"],
+[data-markdown-root],
+[data-testid="agent-response"],
 #conversation p, #chat p, #cascade p,
-[data-testid="autoscroll-viewport"] p, [data-testid="autoscroll-viewport"] li {
+[data-testid="autoscroll-viewport"] p, [data-testid="autoscroll-viewport"] li,
+[data-markdown-root] p, [data-markdown-root] li {
     color: inherit !important;
-    line-height: 1.6 !important;
+    line-height: 1.72 !important;
+    text-align: left !important;
+}
+
+[data-markdown-root] {
+    align-items: flex-start !important;
+}
+
+[data-testid="autoscroll-viewport"] ol, [data-markdown-root] ol {
+    list-style-type: decimal !important;
+    padding-left: 1.6em !important;
+    margin: 0.5em 0 !important;
+    text-align: left !important;
+}
+
+[data-testid="autoscroll-viewport"] ul, [data-markdown-root] ul {
+    list-style-type: disc !important;
+    padding-left: 1.6em !important;
+    margin: 0.5em 0 !important;
+    text-align: left !important;
+}
+
+[data-testid="autoscroll-viewport"] li, [data-markdown-root] li {
+    display: list-item !important;
+    text-align: left !important;
+    margin-bottom: 0.4em !important;
 }
 
 [style*="color: rgb(0, 0, 0)"], [style*="color: black"],
@@ -1771,16 +1824,25 @@ scrollToBottomBtn.addEventListener('click', () => {
 // --- Quick Actions ---
 function quickAction(text) {
     haptic(10);
-    messageInput.value = text;
+    const existing = (messageInput.value || '').trim();
+    if (existing && existing !== text) {
+        messageInput.value = `${existing} ${text}`;
+        showToast('已追加快捷指令到当前草稿', 'info', 1500);
+    } else {
+        messageInput.value = text;
+    }
     resizeTextarea();
     saveDraft();
     messageInput.focus();
 }
 
 // --- Stop Logic ---
-stopBtn.addEventListener('click', async () => {
+// --- Stop Logic (Header + Bottom Dock) ---
+async function handleStopAction() {
     haptic(20);
-    stopBtn.style.opacity = '0.5';
+    if (stopBtn) stopBtn.style.opacity = '0.5';
+    const dockStop = document.getElementById('dockStopBtn');
+    if (dockStop) dockStop.style.opacity = '0.5';
     try {
         const res = await fetchWithAuth('/stop', { method: 'POST' });
         const data = await res.json();
@@ -1793,11 +1855,23 @@ stopBtn.addEventListener('click', async () => {
     } catch (e) {
         showToast('停止指令发送失败', 'error');
     }
-    setTimeout(() => stopBtn.style.opacity = '1', 400);
-});
+    setTimeout(() => {
+        if (stopBtn) stopBtn.style.opacity = '1';
+        if (dockStop) dockStop.style.opacity = '1';
+    }, 400);
+}
 
-// --- New Chat Logic ---
-async function startNewChat() {
+stopBtn.addEventListener('click', handleStopAction);
+const dockStopBtn = document.getElementById('dockStopBtn');
+if (dockStopBtn) {
+    dockStopBtn.addEventListener('click', handleStopAction);
+}
+
+// --- New Chat Logic with 2-tap Armed Confirmation ---
+let newChatArmedTimer = null;
+let isNewChatArmed = false;
+
+async function executeNewChat() {
     haptic(15);
     newChatBtn.style.opacity = '0.5';
     newChatBtn.style.pointerEvents = 'none';
@@ -1824,10 +1898,40 @@ async function startNewChat() {
     setTimeout(() => {
         newChatBtn.style.opacity = '1';
         newChatBtn.style.pointerEvents = 'auto';
+        resetNewChatButton();
     }, 500);
 }
 
-newChatBtn.addEventListener('click', startNewChat);
+function resetNewChatButton() {
+    isNewChatArmed = false;
+    clearTimeout(newChatArmedTimer);
+    newChatBtn.classList.remove('armed');
+    const span = newChatBtn.querySelector('span');
+    if (span) span.textContent = '新对话';
+}
+
+function handleNewChatClick() {
+    // If not chatting yet, open directly without confirmation
+    if (!chatIsOpen) {
+        executeNewChat();
+        return;
+    }
+
+    if (!isNewChatArmed) {
+        isNewChatArmed = true;
+        haptic(10);
+        newChatBtn.classList.add('armed');
+        const span = newChatBtn.querySelector('span');
+        if (span) span.textContent = '确认新建?';
+        showToast('再按一次确认开启新对话', 'info', 2200);
+        newChatArmedTimer = setTimeout(resetNewChatButton, 3000);
+    } else {
+        resetNewChatButton();
+        executeNewChat();
+    }
+}
+
+newChatBtn.addEventListener('click', handleNewChatClick);
 
 // --- Chat History Logic ---
 function renderHistoryCards(chats) {
@@ -1839,7 +1943,7 @@ function renderHistoryCards(chats) {
     if (chats.length === 0) {
         historyList.innerHTML = `
             <div class="history-state-container">
-                <div class="history-state-icon">🔍</div>
+                <div class="history-state-icon">${UI_ICONS.search}</div>
                 <div class="history-state-title">未找到匹配的会话</div>
                 <div class="history-state-desc">尝试换个关键词搜索，或点击下方开启新对话</div>
                 <button class="history-new-btn mt-4">
@@ -1919,11 +2023,13 @@ async function showChatHistory() {
         if (data.error) {
             historyList.innerHTML = `
                 <div class="history-state-container">
-                    <div class="history-state-icon">⚠️</div>
+                    <div class="history-state-icon">${UI_ICONS.warn}</div>
                     <div class="history-state-title">获取历史会话失败</div>
                     <div class="history-state-desc">${escapeHtml(data.error)}</div>
+                    <button type="button" class="history-new-btn mt-4" id="retryHistoryBtn">重试读取</button>
                 </div>
             `;
+            document.getElementById('retryHistoryBtn')?.addEventListener('click', showChatHistory);
             return;
         }
 
@@ -1932,11 +2038,13 @@ async function showChatHistory() {
     } catch (e) {
         historyList.innerHTML = `
             <div class="history-state-container">
-                <div class="history-state-icon">🔌</div>
+                <div class="history-state-icon">${UI_ICONS.offline}</div>
                 <div class="history-state-title">网络连接异常</div>
                 <div class="history-state-desc">无法连接至电脑端服务，请稍后重试。</div>
+                <button type="button" class="history-new-btn mt-4" id="retryHistoryBtn2">重新连接</button>
             </div>
         `;
+        document.getElementById('retryHistoryBtn2')?.addEventListener('click', showChatHistory);
     }
 }
 
@@ -2031,12 +2139,15 @@ function showEmptyState() {
                 <line x1="9" y1="10" x2="15" y2="10"></line>
             </svg>
             <h2>当前尚未打开对话</h2>
-            <p>你可以立即发起一段新对话，或从右上角历史记录中恢复之前的任务。</p>
-            <button class="empty-state-btn" id="newChatFromEmptyBtn">
-                开启新对话
-            </button>
+            <p>你可以立即发起新对话，或从控制面板中的历史会话恢复任务。</p>
+            <div class="empty-state-actions">
+                <button class="empty-state-btn" id="newChatFromEmptyBtn">开启新对话</button>
+                <button class="empty-state-btn secondary" id="historyFromEmptyBtn">历史会话</button>
+            </div>
         </div>
     `;
+    const histBtn = document.getElementById('historyFromEmptyBtn');
+    if (histBtn) histBtn.addEventListener('click', showChatHistory);
 }
 
 // --- Utility: Escape HTML ---
@@ -2529,7 +2640,7 @@ async function openQuotaModal(forceRefresh = false) {
         if (!data.success || !Array.isArray(data.groups) || data.groups.length === 0) {
             modalList.innerHTML = `
                 <div class="history-state-container" style="padding:24px 12px;">
-                    <div class="history-state-icon">📊</div>
+                    <div class="history-state-icon">${UI_ICONS.quota}</div>
                     <div class="history-state-title">${data.busy ? '智能体正在生成中' : '暂未读取到额度数据'}</div>
                     <div class="history-state-desc">${escapeHtml(data.error || '请等待桌面端回复结束后重试')}</div>
                 </div>
@@ -2581,7 +2692,7 @@ async function openQuotaModal(forceRefresh = false) {
     } catch (err) {
         modalList.innerHTML = `
             <div class="history-state-container" style="padding:24px 12px;">
-                <div class="history-state-icon">⚠️</div>
+                <div class="history-state-icon">${UI_ICONS.warn}</div>
                 <div class="history-state-title">读取额度失败</div>
                 <div class="history-state-desc">请确认桌面端服务连接正常</div>
             </div>
@@ -2972,7 +3083,7 @@ async function toggleDictation() {
             if (ok) {
                 isDictating = true;
                 if (voiceBtn) voiceBtn.classList.add('recording');
-                showToast('🎙️ 正在录音，说完再点一次麦克风转写', 'info', 2600);
+                showToast('正在录音，说完再点一次麦克风转写', 'info', 2600);
             }
         } else {
             showToast('当前手机浏览器不支持内置语音识别，可直接点击手机输入法上的麦克风，或在 .env 配置 GEMINI_API_KEY', 'info', 3400);
@@ -3032,7 +3143,7 @@ async function toggleDictation() {
         isDictating = true;
         if (voiceBtn) voiceBtn.classList.add('recording');
         rec.start();
-        showToast('🎙️ 正在聆听，请直接说话...', 'info', 1800);
+        showToast('正在聆听，请直接说话...', 'info', 1800);
     } catch (err) {
         stopDictation();
         showToast('无法启动语音识别，请检查麦克风权限', 'error');
@@ -3099,7 +3210,7 @@ function startLiveListening() {
 
     if (!SpeechRec) {
         if (hasGeminiSTT) {
-            setLivePhase('listening', '🎙️ 录音聆听中，说完点「立即发送」');
+            setLivePhase('listening', '录音聆听中，说完点「立即发送」');
             startCloudAudioRecording('live').then(ok => {
                 if (!ok) setLivePhase('paused', '麦克风未授权，请开启权限后点击圆形按钮重试');
                 else if (liveSendNowBtn) liveSendNowBtn.disabled = false;
@@ -3159,7 +3270,7 @@ function startLiveListening() {
                 }
             } else if ((code === 'service-not-allowed' || code === 'network' || code === 'audio-capture') && hasGeminiSTT) {
                 stopLiveRecognition();
-                setLivePhase('listening', '🎙️ 已切换录音模式，说完点「立即发送」');
+                setLivePhase('listening', '已切换录音模式，说完点「立即发送」');
                 startCloudAudioRecording('live');
                 if (liveSendNowBtn) liveSendNowBtn.disabled = false;
             } else if (code && code !== 'aborted') {
@@ -3464,7 +3575,7 @@ async function handleLoadOlderClick() {
         showToast('展开历史消息失败', 'error');
     } finally {
         loadOlderBtn.disabled = false;
-        loadOlderBtn.textContent = '⬆️ 展开更早';
+        loadOlderBtn.textContent = '展开更早';
     }
 }
 
@@ -3476,7 +3587,7 @@ function renderTranscriptTurns(turns) {
         return;
     }
     transcriptList.innerHTML = turns.map((t, idx) => {
-        const roleLabel = t.role === 'user' ? `🙋 你 (#${idx + 1})` : `🤖 Antigravity (#${idx + 1})`;
+        const roleLabel = t.role === 'user' ? `你 (#${idx + 1})` : `Antigravity (#${idx + 1})`;
         const timeStr = t.time ? new Date(t.time).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
         return `
             <div class="transcript-turn-card ${t.role}">
@@ -4139,10 +4250,45 @@ fetchQueue();
     }
 
     document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && controlPopover?.classList.contains('show')) {
-            setControlPopover(false);
+        if (e.key === 'Escape') {
+            if (controlPopover?.classList.contains('show')) {
+                setControlPopover(false);
+                return;
+            }
+            if (historyLayer?.classList.contains('show')) {
+                hideChatHistory();
+                return;
+            }
+            if (modalOverlay?.classList.contains('show')) {
+                closeModal();
+                return;
+            }
+            if (transcriptModal?.classList.contains('show')) {
+                transcriptModal.classList.remove('show');
+                return;
+            }
+            if (filesModal?.classList.contains('show')) {
+                filesModal.classList.remove('show');
+                return;
+            }
+            const imgModal = document.getElementById('imageModalOverlay');
+            if (imgModal && imgModal.style.display !== 'none') {
+                imgModal.style.display = 'none';
+                return;
+            }
         }
     });
+
+    const reconnectBtn = document.getElementById('manualReconnectBtn');
+    if (reconnectBtn) {
+        reconnectBtn.addEventListener('click', () => {
+            haptic(15);
+            showToast('正在主动重新连接桌面端...', 'info', 1800);
+            connectWebSocket();
+            fetchAppState();
+            loadSnapshot(true);
+        });
+    }
 
     // Unified Input Dock bottom-left toolbar controls (/, @, collapse quick tags)
     const QUICK_COLLAPSED_KEY = 'ag_quick_chips_collapsed';
