@@ -10,7 +10,7 @@
     <title>Antigravity 掌上控制台</title>
     <link rel="manifest" href="/manifest.json">
     <link rel="icon" type="image/svg+xml" href="/icon.svg">
-    <link rel="stylesheet" href="css/style.css?v=0.8.2">
+    <link rel="stylesheet" href="css/style.css?v=0.8.9">
     <!-- Security: Content Security Policy -->
     <meta http-equiv="Content-Security-Policy"
         content="default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';">
@@ -24,6 +24,15 @@
     <div class="offline-banner" id="offlineBanner" style="display: none;">
         <span>网络已断开，正在尝试重连桌面端...</span>
         <button type="button" id="manualReconnectBtn">立即重连</button>
+    </div>
+
+    <!-- 跨端关键节点提醒条（待审批 / 报错 / 完工 / AutoCompact） -->
+    <div class="pet-alert-banner" id="petAlertBanner" style="display: none;" role="alert">
+        <div class="pet-alert-main">
+            <span class="pet-alert-badge" id="petAlertBadge">通知</span>
+            <span class="pet-alert-text" id="petAlertText"></span>
+        </div>
+        <button class="pet-alert-close" id="petAlertCloseBtn" type="button" aria-label="关闭提醒">×</button>
     </div>
 
     <!-- 单行精简顶栏 (~50px) -->
@@ -45,9 +54,13 @@
             </div>
 
             <div class="header-controls">
-                <div class="model-mode-pill" aria-label="模型与运行模式切换">
+                <div class="model-mode-pill" aria-label="模型、思考等级与运行模式切换">
                     <button class="mm-seg" id="modelBtn" type="button" title="切换模型">
                         <span id="modelText">检测模型中...</span>
+                    </button>
+                    <span class="mm-divider" aria-hidden="true"></span>
+                    <button class="mm-seg mm-thinking" id="thinkingBtn" type="button" title="切换模型思考等级">
+                        <span id="thinkingText">思考</span>
                     </button>
                     <span class="mm-divider" aria-hidden="true"></span>
                     <button class="mm-seg mm-mode" id="modeBtn" type="button" title="切换运行模式">
@@ -299,6 +312,16 @@
 
             <!-- 一体化大圆角输入卡片 -->
             <div class="input-section">
+                <!-- 贴边无框桌面宠物挂件（站在输入卡片边缘，还原电脑版体验） -->
+                <div class="pet-dock-companion" id="petDockCompanion" style="display: none;">
+                    <button class="pet-dock-bubble" id="petDockBubble" type="button" title="点击收起/展开气泡">
+                        <span class="pet-dock-bubble-text" id="petDockBubbleText">待机中</span>
+                        <span class="pet-dock-subbadge" id="petDockSubBadge" style="display: none;"></span>
+                    </button>
+                    <button class="pet-dock-sprite-btn" id="petDockSpriteBtn" type="button" aria-label="Gemini 娘桌宠（点击摸头，左右拖动换位）" title="点我摸头，也可左右拖动">
+                        <img class="pet-dock-sprite" id="petDockSprite" src="" alt="Gemini 娘" draggable="false">
+                    </button>
+                </div>
                 <div class="input-wrapper">
                     <div class="input-top-row">
                         <textarea id="messageInput" placeholder="给 Antigravity 发消息..." rows="1" enterkeyhint="send" autocomplete="off" autocapitalize="sentences" spellcheck="false"></textarea>
@@ -526,7 +549,7 @@
         </div>
     </div>
 
-    <script src="js/app.js?v=0.8.2"></script>
+    <script src="js/app.js?v=0.8.9"></script>
 </body>
 
 </html>

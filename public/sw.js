@@ -1,4 +1,4 @@
-const SW_VERSION = '0.8.2';
+const SW_VERSION = '0.8.5';
 
 self.addEventListener('install', () => {
     self.skipWaiting();

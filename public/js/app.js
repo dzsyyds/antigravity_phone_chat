@@ -16,11 +16,13 @@ const historyBtn = document.getElementById('historyBtn');
 
 const modeBtn = document.getElementById('modeBtn');
 const modelBtn = document.getElementById('modelBtn');
+const thinkingBtn = document.getElementById('thinkingBtn');
 const modalOverlay = document.getElementById('modalOverlay');
 const modalList = document.getElementById('modalList');
 const modalTitle = document.getElementById('modalTitle');
 const modeText = document.getElementById('modeText');
 const modelText = document.getElementById('modelText');
+const thinkingText = document.getElementById('thinkingText');
 const historyLayer = document.getElementById('historyLayer');
 const historyList = document.getElementById('historyList');
 const historySearchInput = document.getElementById('historySearchInput');
@@ -151,7 +153,7 @@ async function fetchWithAuth(url, options = {}) {
 
 const ALERTS_KEY = 'ag_alerts_enabled';
 const BASE_DOC_TITLE = document.title;
-let alertsEnabled = localStorage.getItem(ALERTS_KEY) === 'true';
+let alertsEnabled = localStorage.getItem(ALERTS_KEY) !== 'false';
 let prevIsBusy = null;
 let prevPendingCount = 0;
 let pendingAttachment = null;
@@ -185,6 +187,30 @@ function playAlertTone() {
     } catch (e) {}
 }
 
+function sendSystemNotification(title, body, type = 'success') {
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    const opts = {
+        body: body || '',
+        icon: '/pet-sprite/celebrate-confetti.webp',
+        tag: `ag-notify-${type}`,
+        renotify: true
+    };
+    if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.ready
+            .then((reg) => {
+                if (reg && typeof reg.showNotification === 'function') {
+                    return reg.showNotification(title, opts);
+                }
+                new Notification(title, opts);
+            })
+            .catch(() => {
+                try { new Notification(title, opts); } catch (e) {}
+            });
+    } else {
+        try { new Notification(title, opts); } catch (e) {}
+    }
+}
+
 function triggerMobileAlert(title, body, type = 'success') {
     showToast(`${title}${body ? ' · ' + body : ''}`, type, 3200);
     if (!alertsEnabled) return;
@@ -193,9 +219,7 @@ function triggerMobileAlert(title, body, type = 'success') {
     clearTimeout(titleFlashTimer);
     document.title = `[完成] ${title}`;
     titleFlashTimer = setTimeout(() => { document.title = BASE_DOC_TITLE; }, 5000);
-    if ('Notification' in window && Notification.permission === 'granted') {
-        try { new Notification(title, { body: body || '' }); } catch (e) {}
-    }
+    sendSystemNotification(title, body, type);
 }
 
 applyNotifyUI();
@@ -302,8 +326,16 @@ async function openNotifySettingsModal() {
         syncNotifyBadgeState();
         if (alertsEnabled) {
             playAlertTone();
-            if ('Notification' in window && Notification.permission === 'default') {
-                try { await Notification.requestPermission(); } catch {}
+            if (!window.isSecureContext) {
+                showToast('已开启页内铃声与横幅提醒（系统通知栏需 HTTPS 链接或开启 SSL）', 'info', 3000);
+            } else if ('Notification' in window) {
+                let perm = Notification.permission;
+                if (perm === 'default') {
+                    try { perm = await Notification.requestPermission(); } catch {}
+                }
+                if (perm === 'granted') {
+                    sendSystemNotification('Antigravity 通知栏已开启', '任务完成或需要审批时将在此提醒你', 'info');
+                }
             }
         }
     });
@@ -386,10 +418,21 @@ async function fetchAppState() {
             modeBtn.classList.toggle('active', isReview);
         }
 
-        // Model Sync
+        // Model & Thinking Level Sync
         if (data.model && data.model !== 'Unknown') {
             currentModel = data.model;
-            modelText.textContent = data.model;
+            let displayModel = data.model;
+            if (data.thinkingLevel) {
+                const escapedLevel = data.thinkingLevel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                displayModel = displayModel.replace(new RegExp(`\\s+${escapedLevel}$`, 'i'), '').trim() || data.model;
+            }
+            modelText.textContent = displayModel;
+        }
+        if (thinkingText) {
+            const lvl = data.thinkingLevel || '';
+            const shortMap = { 'extra high': 'XHigh', 'medium': 'Med', 'minimal': 'Min', 'low': 'Low', 'high': 'High', 'max': 'Max', 'off': 'Off' };
+            thinkingText.textContent = lvl ? (shortMap[lvl.toLowerCase()] || lvl) : '思考';
+            if (thinkingBtn) thinkingBtn.title = lvl ? `当前思考等级: ${lvl}（点击切换）` : '切换模型思考等级';
         }
 
         // Active Conversation Title
@@ -543,15 +586,18 @@ let queuedSnapshotReload = false;
 let queuedForceBottom = false;
 let lastSnapshotRenderAt = 0;
 let snapshotThrottleTimer = null;
+let isDraggingPet = false;
+
+const STREAM_THROTTLE_MS = 320;
 
 function scheduleSnapshotLoad(forceBottom = false) {
-    if (document.hidden) {
+    if (document.hidden || isDraggingPet) {
         pendingSnapshotUpdate = true;
         return;
     }
     if (forceBottom) queuedForceBottom = true;
     const elapsed = Date.now() - lastSnapshotRenderAt;
-    if (!isLoadingSnapshot && elapsed >= 1100) {
+    if (!isLoadingSnapshot && elapsed >= STREAM_THROTTLE_MS) {
         const fb = queuedForceBottom;
         queuedForceBottom = false;
         loadSnapshot(fb);
@@ -559,7 +605,7 @@ function scheduleSnapshotLoad(forceBottom = false) {
     }
     queuedSnapshotReload = true;
     if (!snapshotThrottleTimer) {
-        const waitMs = Math.max(120, 1100 - elapsed);
+        const waitMs = Math.max(16, STREAM_THROTTLE_MS - elapsed);
         snapshotThrottleTimer = setTimeout(() => {
             snapshotThrottleTimer = null;
             if (!isLoadingSnapshot && queuedSnapshotReload) {
@@ -574,6 +620,7 @@ function scheduleSnapshotLoad(forceBottom = false) {
 
 let wsReconnectTimer = null;
 let wsHeartbeatTimer = null;
+let lastWsPongAt = Date.now();
 
 function connectWebSocket() {
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
@@ -592,30 +639,38 @@ function connectWebSocket() {
 
     ws.onopen = () => {
         wsConnected = true;
+        lastWsPongAt = Date.now();
         updateConnectionVisual();
         loadSnapshot(true);
         clearInterval(wsHeartbeatTimer);
         wsHeartbeatTimer = setInterval(() => {
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                try { ws.send(JSON.stringify({ type: 'ping' })); } catch (e) {}
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            if (Date.now() - lastWsPongAt > 28000) {
+                try { ws.close(); } catch (e) {}
+                return;
             }
-        }, 25000);
+            try { ws.send(JSON.stringify({ type: 'ping' })); } catch (e) {}
+        }, 12000);
     };
 
     ws.onmessage = (event) => {
+        lastWsPongAt = Date.now();
         const data = JSON.parse(event.data);
+        if (data.type === 'pong') return;
         if (data.type === 'error' && data.message === 'Unauthorized') {
             window.location.href = '/login.html';
             return;
         }
         if (data.type === 'snapshot_update' && autoRefreshEnabled) {
-            if (userIsScrolling || document.hidden) {
+            if (userIsScrolling || isDraggingPet || document.hidden) {
                 pendingSnapshotUpdate = true;
             } else {
                 scheduleSnapshotLoad(false);
             }
         } else if (data.type === 'queue_update' && typeof renderQueueBar === 'function') {
             renderQueueBar(data.queue || []);
+        } else if (data.type === 'pet_state' && typeof applyPetBridgeState === 'function') {
+            applyPetBridgeState(data.data);
         }
     };
 
@@ -685,14 +740,28 @@ function patchElementChildren(liveEl, nextEl, depth = 0) {
         if (cur._agRawHash === hash) continue;
 
         // Recursively patch deep containers (like active assistant turns) so earlier blocks stay mounted and scrollTop never clamps
-        if (depth < 3 && cur.tagName === inc.tagName && cur.className === inc.className && cur.children.length > 0 && inc.children.length > 0) {
+        if (depth < 5 && cur.tagName === inc.tagName && cur.className === inc.className && cur.children.length > 0 && inc.children.length > 0) {
             cur._agRawHash = hash;
             patchElementChildren(cur, inc, depth + 1);
             continue;
         }
 
+        // Preserve local <details open> state across node replacement
+        const openDetailsIndices = [];
+        if (cur.tagName === 'DETAILS' && cur.open) openDetailsIndices.push(-1);
+        cur.querySelectorAll('details').forEach((d, idx) => {
+            if (d.open) openDetailsIndices.push(idx);
+        });
+
         const imported = document.importNode(inc, true);
         imported._agRawHash = hash;
+        if (openDetailsIndices.length > 0) {
+            if (openDetailsIndices.includes(-1) && imported.tagName === 'DETAILS') imported.open = true;
+            const nextDetails = imported.querySelectorAll('details');
+            openDetailsIndices.forEach((idx) => {
+                if (idx >= 0 && nextDetails[idx]) nextDetails[idx].open = true;
+            });
+        }
         cur.replaceWith(imported);
         addMobileCopyButtons(imported);
     }
@@ -1123,7 +1192,7 @@ th, td {
             queuedSnapshotReload = false;
             const fb = queuedForceBottom;
             queuedForceBottom = false;
-            setTimeout(() => scheduleSnapshotLoad(fb), 120);
+            setTimeout(() => scheduleSnapshotLoad(fb), 60);
         }
     }
 }
@@ -1630,7 +1699,10 @@ async function sendMessage() {
     saveDraft();
 
     // Zero-wait optimistic bubble rendered immediately before network round-trip
-    const optimisticRow = (!attachment && message) ? appendOptimisticMessage(message) : null;
+    const optimisticPreview = attachment
+        ? (message ? `[图片: ${attachment.fileName || 'image'}]\n${message}` : `[图片: ${attachment.fileName || 'image'}]`)
+        : message;
+    const optimisticRow = optimisticPreview ? appendOptimisticMessage(optimisticPreview) : null;
 
     sendBtn.disabled = true;
     sendBtn.classList.add('sending');
@@ -1668,7 +1740,7 @@ async function sendMessage() {
 
         if (res.ok && data.success !== false) {
             if (attachment) clearAttachment();
-            if (optimisticRow) updateOptimisticMessageStatus(optimisticRow, '已送达', true);
+            if (optimisticRow) updateOptimisticMessageStatus(optimisticRow, '已送达，等待回复…', false);
             const sentMsg = attachment
                 ? (data.autoSent === false ? '图片已附加到桌面输入框，请输入文字后发送' : '图片已发送至桌面端')
                 : '已发送';
@@ -2265,6 +2337,56 @@ modelBtn.addEventListener('click', async () => {
         }
     });
 });
+
+if (thinkingBtn) {
+    thinkingBtn.addEventListener('click', async () => {
+        haptic(10);
+        const prevText = thinkingText ? thinkingText.textContent : '思考';
+        if (thinkingText) thinkingText.textContent = '读取中...';
+        let levelsToDisplay = [
+            { name: 'Low', badge: '', disabled: false, active: false },
+            { name: 'Medium', badge: '', disabled: false, active: false },
+            { name: 'High', badge: '', disabled: false, active: false },
+            { name: 'Extra High', badge: '', disabled: false, active: false }
+        ];
+        try {
+            const res = await fetchWithAuth('/thinking-levels');
+            const data = await res.json();
+            if (data.success && Array.isArray(data.levels) && data.levels.length > 0) {
+                levelsToDisplay = data.levels;
+            } else if (data.error) {
+                showToast(data.error, 'info', 2200);
+                if (thinkingText) thinkingText.textContent = prevText;
+                return;
+            }
+        } catch (e) {}
+        if (thinkingText) thinkingText.textContent = prevText;
+
+        openModal('切换模型思考等级', levelsToDisplay, async (level) => {
+            if (thinkingText) thinkingText.textContent = '切换中...';
+            try {
+                const res = await fetchWithAuth('/set-thinking', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ level })
+                });
+                const data = await res.json();
+                if (data.success) {
+                    const shortMap = { 'extra high': 'XHigh', 'medium': 'Med', 'minimal': 'Min', 'low': 'Low', 'high': 'High', 'max': 'Max', 'off': 'Off' };
+                    if (thinkingText) thinkingText.textContent = shortMap[level.toLowerCase()] || level;
+                    showToast(`思考等级已切换为：${level}`, 'success');
+                    setTimeout(fetchAppState, 400);
+                } else {
+                    showToast('切换失败: ' + (data.error || '未知错误'), 'error');
+                    if (thinkingText) thinkingText.textContent = prevText;
+                }
+            } catch (e) {
+                showToast('网络请求失败', 'error');
+                if (thinkingText) thinkingText.textContent = prevText;
+            }
+        });
+    });
+}
 
 // --- Viewport / Keyboard Handling (Android + iOS Rock-Solid Pinning) ---
 let baseViewportHeight = Math.max(window.innerHeight || 0, document.documentElement.clientHeight || 0, 600);
@@ -3653,8 +3775,15 @@ document.addEventListener('visibilitychange', () => {
     }
     if (!document.hidden) {
         pendingSnapshotUpdate = false;
-        if (!ws || ws.readyState === WebSocket.CLOSED) {
+        if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
             connectWebSocket();
+        } else if (ws.readyState === WebSocket.OPEN) {
+            if (Date.now() - lastWsPongAt > 20000) {
+                try { ws.close(); } catch (e) {}
+                connectWebSocket();
+            } else {
+                try { ws.send(JSON.stringify({ type: 'ping' })); } catch (e) {}
+            }
         }
         loadSnapshot();
         fetchAppState();
@@ -4325,4 +4454,288 @@ fetchQueue();
     });
 
     if (typeof updateFabOffset === 'function') updateFabOffset();
+})();
+
+// --- Floating Edge Gemini Pet Companion & Cross-Device Node Alerts ---
+(function initGeminiPetBridgeUI() {
+    const petCompanion = document.getElementById('petDockCompanion');
+    const petBubble = document.getElementById('petDockBubble');
+    const petBubbleText = document.getElementById('petDockBubbleText');
+    const petSubBadge = document.getElementById('petDockSubBadge');
+    const petSpriteBtn = document.getElementById('petDockSpriteBtn');
+    const petSpriteImg = document.getElementById('petDockSprite');
+    const petAlertBanner = document.getElementById('petAlertBanner');
+    const petAlertBadge = document.getElementById('petAlertBadge');
+    const petAlertText = document.getElementById('petAlertText');
+    const petAlertCloseBtn = document.getElementById('petAlertCloseBtn');
+
+    if (!petCompanion || !petSpriteBtn || !petSpriteImg || !petBubbleText) return;
+
+    const DIRECT_SPRITES = new Set([
+        'searching', 'thinking', 'reading', 'writing', 'running', 'delegating',
+        'idle', 'sleeping', 'listening', 'pat', 'compact', 'oops', 'asking',
+        'happy', 'puffed', 'sulk', 'surprised', 'tired', 'yawn', 'drink',
+        'float', 'hum', 'loaf', 'coaxed', 'forgiven', 'vision-peek',
+        'typing-bongo', 'celebrate-confetti', 'approval-wave'
+    ]);
+
+    function resolvePetSpriteFile(status) {
+        const s = String(status || 'idle').toLowerCase().trim();
+        if (s === 'celebrating' || s === 'celebrate') return 'celebrate-confetti.webp';
+        if (s === 'praising' || s === 'praised') return 'happy.webp';
+        if (s === 'error' || s === 'failed') return 'oops.webp';
+        if (s === 'approval' || s === 'waiting') return 'approval-wave.webp';
+        if (s === 'working' || s === 'coding' || s === 'editing') return 'typing-bongo.webp';
+        if (s === 'tool' || s === 'terminal' || s === 'shell' || s === 'command') return 'running.webp';
+        if (DIRECT_SPRITES.has(s)) return `${s}.webp`;
+        return 'idle.webp';
+    }
+
+    petSpriteImg.addEventListener('error', () => {
+        if (!petSpriteImg.dataset.fallbackTried) {
+            petSpriteImg.dataset.fallbackTried = '1';
+            petSpriteImg.src = '/pet-sprite/idle.webp';
+        }
+    });
+
+    let lastSpriteFile = '';
+    let prevPetBusy = false;
+    let prevPetElapsed = 0;
+    let dismissedAlertSig = '';
+    let activeAlertSig = '';
+    let patOverrideUntil = 0;
+    let patTimer = null;
+    let lastServerState = null;
+
+    const BUBBLE_COLLAPSED_KEY = 'ag_pet_bubble_collapsed';
+    if (petBubble && localStorage.getItem(BUBBLE_COLLAPSED_KEY) === 'true') {
+        petBubble.classList.add('is-collapsed');
+    }
+    if (petBubble) {
+        petBubble.addEventListener('click', () => {
+            haptic(6);
+            const next = !petBubble.classList.contains('is-collapsed');
+            petBubble.classList.toggle('is-collapsed', next);
+            try { localStorage.setItem(BUBBLE_COLLAPSED_KEY, String(next)); } catch {}
+        });
+    }
+
+    // Smooth 60/120fps GPU-composited 2D dragging (zero layout reflow, zero drop-shadow overhead)
+    const PET_POS_KEY = 'ag_pet_offset_xy_v1';
+    let petOffset = { x: 0, y: 0 };
+    try {
+        const saved = JSON.parse(localStorage.getItem(PET_POS_KEY) || 'null');
+        if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+            petOffset = { x: saved.x, y: saved.y };
+        }
+    } catch {}
+
+    function clampPetOffset(x, y) {
+        const vw = window.innerWidth || 390;
+        const vh = window.innerHeight || 844;
+        const minX = -Math.max(80, vw - 100);
+        const maxX = 8;
+        const minY = -Math.max(200, vh - 110);
+        const maxY = 12;
+        return {
+            x: Math.round(Math.max(minX, Math.min(maxX, x))),
+            y: Math.round(Math.max(minY, Math.min(maxY, y)))
+        };
+    }
+
+    petOffset = clampPetOffset(petOffset.x, petOffset.y);
+    petCompanion.style.transform = `translate3d(${petOffset.x}px, ${petOffset.y}px, 0)`;
+
+    let dragState = null;
+    let suppressNextTap = false;
+
+    petSpriteBtn.addEventListener('dragstart', (e) => e.preventDefault());
+
+    petSpriteBtn.addEventListener('pointerdown', (e) => {
+        dragState = {
+            pointerId: e.pointerId,
+            startX: e.clientX,
+            startY: e.clientY,
+            baseX: petOffset.x,
+            baseY: petOffset.y,
+            nextX: petOffset.x,
+            nextY: petOffset.y,
+            moved: false
+        };
+        try { petSpriteBtn.setPointerCapture(e.pointerId); } catch {}
+    });
+
+    petSpriteBtn.addEventListener('pointermove', (e) => {
+        if (!dragState || e.pointerId !== dragState.pointerId) return;
+        const dx = e.clientX - dragState.startX;
+        const dy = e.clientY - dragState.startY;
+        if (!dragState.moved && (Math.abs(dx) > 4 || Math.abs(dy) > 4)) {
+            dragState.moved = true;
+            isDraggingPet = true;
+            petCompanion.classList.add('is-dragging');
+        }
+        if (!dragState.moved) return;
+        const clamped = clampPetOffset(dragState.baseX + dx, dragState.baseY + dy);
+        dragState.nextX = clamped.x;
+        dragState.nextY = clamped.y;
+        petOffset.x = clamped.x;
+        petOffset.y = clamped.y;
+        petCompanion.style.transform = `translate3d(${clamped.x}px, ${clamped.y}px, 0)`;
+    });
+
+    const finishDrag = (e) => {
+        if (!dragState || e.pointerId !== dragState.pointerId) return;
+        const wasMoved = dragState.moved;
+        if (wasMoved) {
+            petOffset = { x: dragState.nextX, y: dragState.nextY };
+            petCompanion.style.transform = `translate3d(${petOffset.x}px, ${petOffset.y}px, 0)`;
+            suppressNextTap = true;
+            setTimeout(() => { suppressNextTap = false; }, 120);
+            try { localStorage.setItem(PET_POS_KEY, JSON.stringify(petOffset)); } catch {}
+        }
+        dragState = null;
+        isDraggingPet = false;
+        petCompanion.classList.remove('is-dragging');
+        if (wasMoved) {
+            if (lastServerState) window.applyPetBridgeState(lastServerState);
+            if (pendingSnapshotUpdate) {
+                pendingSnapshotUpdate = false;
+                scheduleSnapshotLoad(false);
+            }
+        }
+    };
+    petSpriteBtn.addEventListener('pointerup', finishDrag);
+    petSpriteBtn.addEventListener('pointercancel', finishDrag);
+
+    function showPetAlert(level, badgeLabel, text, sig, notifyTitle = '') {
+        if (!sig || sig === dismissedAlertSig || sig === activeAlertSig) return;
+        activeAlertSig = sig;
+        if (petAlertBanner && petAlertBadge && petAlertText) {
+            petAlertBanner.setAttribute('data-level', level);
+            petAlertBadge.textContent = badgeLabel;
+            petAlertText.textContent = text;
+            petAlertBanner.style.display = 'flex';
+        }
+        if (notifyTitle && typeof triggerMobileAlert === 'function') {
+            const toastType = level === 'error' ? 'error' : (level === 'done' ? 'success' : 'info');
+            triggerMobileAlert(notifyTitle, text, toastType);
+        }
+    }
+
+    function hidePetAlert() {
+        if (!petAlertBanner) return;
+        petAlertBanner.style.display = 'none';
+    }
+
+    if (petAlertCloseBtn) {
+        petAlertCloseBtn.addEventListener('click', () => {
+            if (activeAlertSig) dismissedAlertSig = activeAlertSig;
+            activeAlertSig = '';
+            hidePetAlert();
+        });
+    }
+
+    window.applyPetBridgeState = function applyPetBridgeState(state) {
+        if (!state || !state.connected) {
+            petCompanion.style.display = 'none';
+            return;
+        }
+        lastServerState = state;
+        if (isDraggingPet) return;
+
+        const agent = state.agent || {};
+        const amb = state.ambientBubble || null;
+        const status = agent.status || 'idle';
+        const isPatting = Date.now() < patOverrideUntil;
+        const spriteFile = isPatting ? 'pat.webp' : resolvePetSpriteFile(status);
+
+        if (spriteFile !== lastSpriteFile) {
+            lastSpriteFile = spriteFile;
+            delete petSpriteImg.dataset.fallbackTried;
+            petSpriteImg.src = `/pet-sprite/${spriteFile}`;
+        }
+
+        const isCompactAmb = amb && /compact|自动压缩/i.test(`${amb.event || ''} ${amb.text || ''}`);
+        let displayText = isPatting ? '被主人摸头了，干劲满满喵~' : (agent.actionText || '').trim();
+        if (!displayText && isCompactAmb && amb.text) {
+            displayText = amb.text.trim();
+        }
+        if (!displayText) {
+            displayText = agent.busy ? '正在努力处理中…' : '正在待命，随时呼叫我~';
+        }
+        if (!isPatting && agent.busy && Number(agent.elapsedSec) > 0 && !/\d+s/.test(displayText)) {
+            displayText = `${displayText} (${agent.elapsedSec}s)`;
+        }
+        petBubbleText.textContent = displayText;
+
+        const subCount = Number(agent.subagentCount || 0);
+        if (petSubBadge) {
+            if (subCount > 0) {
+                petSubBadge.textContent = `+${subCount}`;
+                petSubBadge.style.display = 'inline-block';
+            } else {
+                petSubBadge.style.display = 'none';
+            }
+        }
+
+        petCompanion.style.display = 'inline-flex';
+
+        // Cross-device key node alerts + System Notification Bar
+        const pendingList = Array.isArray(state.pendingConfirmations) ? state.pendingConfirmations : [];
+        const pendingCount = Number(state.totalPendingCount || pendingList.length || 0);
+
+        if (pendingCount > 0) {
+            const firstPending = pendingList[0] || {};
+            const detail = firstPending.title || firstPending.summary || firstPending.command || firstPending.label || `桌面端有 ${pendingCount} 项待审批操作`;
+            showPetAlert('approval', '待审批', detail, `approval:${pendingCount}:${detail}`, 'Antigravity 等待审批');
+        } else if (status === 'oops' || status === 'error') {
+            const errTxt = agent.actionText || '任务执行出现异常，请前往查看';
+            showPetAlert('error', '报错', errTxt, `error:${state.ts || errTxt}`, 'Antigravity 执行异常');
+        } else if (status === 'compact' || isCompactAmb) {
+            const cmpTxt = (isCompactAmb && amb.text) ? amb.text : (agent.actionText || '上下文已完成 AutoCompact 自动压缩');
+            const cmpId = (amb && amb.id) ? amb.id : `${status}:${cmpTxt}`;
+            showPetAlert('compact', '自动压缩', cmpTxt, `compact:${cmpId}`, 'AutoCompact 自动压缩');
+        } else if (status === 'celebrating' || (prevPetBusy && !agent.busy && prevPetElapsed >= 5)) {
+            const doneTxt = agent.actionText || '长任务已执行完毕，请查看结果';
+            showPetAlert('done', '已完工', doneTxt, `done:${Math.floor((state.ts || Date.now()) / 5000)}:${doneTxt}`, 'Antigravity 任务已完成');
+        } else if (activeAlertSig && activeAlertSig.startsWith('approval:') && pendingCount === 0) {
+            activeAlertSig = '';
+            hidePetAlert();
+        }
+
+        prevPetBusy = Boolean(agent.busy);
+        prevPetElapsed = Number(agent.elapsedSec || 0);
+    };
+
+    petSpriteBtn.addEventListener('click', async () => {
+        if (suppressNextTap) return;
+        haptic(10);
+        petSpriteBtn.classList.remove('is-patted');
+        void petSpriteBtn.offsetWidth;
+        petSpriteBtn.classList.add('is-patted');
+
+        patOverrideUntil = Date.now() + 2200;
+        if (lastServerState) window.applyPetBridgeState(lastServerState);
+        clearTimeout(patTimer);
+        patTimer = setTimeout(() => {
+            patOverrideUntil = 0;
+            if (lastServerState) window.applyPetBridgeState(lastServerState);
+        }, 2250);
+
+        try {
+            const res = await fetchWithAuth('/pet-headpat', { method: 'POST' });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || !data.success) {
+                showToast('桌宠当前离线', 'info', 1400);
+            }
+        } catch (e) {
+            showToast('桌宠当前离线', 'info', 1400);
+        }
+    });
+
+    // Initial state pull fallback (in case SSE arrived before WS mounted)
+    fetchWithAuth('/pet-state')
+        .then(r => r.ok ? r.json() : null)
+        .then(data => { if (data) window.applyPetBridgeState(data); })
+        .catch(() => {});
 })();

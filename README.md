@@ -11,7 +11,7 @@
 [![Antigravity 2.0](https://img.shields.io/badge/适配-Antigravity%202.0-indigo.svg)](#核心特性)
 [![CI Check](https://github.com/dzsyyds/antigravity_phone_chat/actions/workflows/ci.yml/badge.svg)](https://github.com/dzsyyds/antigravity_phone_chat/actions/workflows/ci.yml)
 
-[核心特性](#核心特性) · [快速开始](#快速开始) · [公网远程访问](#公网远程访问) · [版本记录](RELEASE_NOTES.md) · [开源协议与致谢](#开源协议与致谢)
+[界面预览](#界面预览) · [核心特性](#核心特性) · [快速开始](#快速开始) · [公网远程访问](#公网远程访问) · [版本记录](RELEASE_NOTES.md) · [开源协议与致谢](#开源协议与致谢)
 
 </div>
 
@@ -20,30 +20,63 @@
 > [!NOTE]
 > **关于本项目（GPL-3.0 合规二次开发声明）**
 > 本仓库为开源项目 [`krishnakanthb13/antigravity_phone_chat`](https://github.com/krishnakanthb13/antigravity_phone_chat)（其前身为 [`gherghett/Antigravity-Shit-Chat`](https://github.com/gherghett/Antigravity-Shit-Chat)）的公开 Fork 分支，严格遵循 **GNU GPL v3.0** 协议保留完整版权声明与提交历史。
-> 针对 **Antigravity 2.0 桌面端架构变更** 以及 **国内手机浏览器的实际使用痛点**，本分支已完成全中文界面重构与大量底层稳定性增强。
+> 针对 **Antigravity 2.0 桌面端架构变更** 以及 **国内手机浏览器的实际使用痛点**，本分支已完成全中文界面重构、模型思考等级切换、本地 Gemini 娘桌宠联动与底层流畅度增强。
+
+---
+
+## 界面预览
+
+### 平板 / 桌面宽屏控制台（含输入区边缘桌宠联动）
+
+<div align="center">
+  <img src="assets/screenshots/tablet-dashboard.png" alt="平板端控制台与底部贴边桌宠" width="880" />
+</div>
+
+### 手机竖屏三视图：主会话 + 控制中心 + 安全登录
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="assets/screenshots/mobile-chat-pet.png" alt="手机竖屏主控台与贴边桌宠" width="240" /><br />
+      <sub><b>主控台 & 自由拖动贴边桌宠</b><br />支持模型/思考等级/模式直切与实时动作气泡</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="assets/screenshots/mobile-control-center.png" alt="手机控制中心三分组面板" width="240" /><br />
+      <sub><b>控制中心 & 额度直显</b><br />会话/功能/连接三分组、Git Diff 审阅、扫码免密</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="assets/screenshots/mobile-login.png" alt="深色毛玻璃登录鉴权页" width="240" /><br />
+      <sub><b>深色毛玻璃登录页</b><br />局域网免密直连与公网口令/扫码鉴权</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
 ## 核心特性
 
 ### 1. 全中文移动端与 Antigravity 2.0 深度适配
-- **全界面中文化**：手机主控台（[`public/index.html`](public/index.html)）、登录鉴权页（[`public/login.html`](public/login.html)）、交互提示与服务端报错全面汉化。
+- **全界面中文化**：手机主控台（[`public/index.html`](public/index.html)）、登录鉴权页（[`public/login.html`](public/login.html)）、交互提示与服务端报错全面汉化，统一精细矢量 SVG 图标。
+- **模型引擎与思考等级（Thinking Level）直切**：顶栏集成 `[模型 | 思考等级 | 极速/审查]` 三段式切换胶囊，支持在手机端直接切换 `Low / Medium / High / Extra High` 推理等级。
 - **去除海外外链阻断**：移除会拖慢国内移动网络的 Google Fonts 外部字体请求，手机端秒开响应。
-- **Antigravity 2.0 镜像与注入兼容**：适配新版桌面端 DOM 结构、`:root` CSS 变量同步以及 Lexical 富文本输入框，远程发消息、停生成、审批操作（Allow / Reject 等）精准直达。
+- **Antigravity 2.0 镜像与注入兼容**：适配新版桌面端 DOM 结构、`:root` CSS 变量同步以及 Lexical 富文本输入框，远程发消息（支持零等待乐观气泡上屏）、停生成（顶栏+底部拇指热区双停止按钮）、审批操作精准直达。
 
-### 2. 顶部栏「一眼可见」模型剩余额度
-- **无需点开二级菜单**：顶部设置栏首位直接常驻显示当前剩余额度胶囊（例如 `5h 82% · 周 94%`），并按剩余百分比自动变色（正常绿 / 预警橙 / 低额红）。
-- **分组详情与即时刷新**：后端 `/quota` 接口带 `120s` 缓存与启动预热；点击胶囊可展开完整模型分组额度及重置倒计时，并支持一键 `🔄 立即刷新`。
+### 2. 本地桌面宠物联动与跨端节点提醒（可选静默降级）
+- **无框贴边小桌宠**：自动通过本机 SSE（`http://127.0.0.1:47921/bridge/events`）静默桥接本地 `gemini-pet` 状态，在输入卡片边缘展示透明无框动态 Gemini 娘与实时动作气泡，支持全屏 60fps 自由拖动与点击摸头互动；桌面端未启动时自动隐藏且零报错。
+- **跨端强提醒与系统通知栏**：当触发命令待审批、任务异常报错、长任务完工或 `AutoCompact` 自动压缩时，自动弹出顶部可关闭提醒条，并结合 Service Worker 系统通知栏、响铃与震动即时提醒。
 
-### 3. 手机传图、多窗口切换与代码 Diff 审阅
+### 3. 控制中心三分组与模型剩余额度直显
+- **分组清晰的控制中心**：顶部设置栏打开后按「会话与工作区」、「功能与设备」、「连接」三块呈现，顶部直接常驻显示当前剩余额度胶囊（例如 `5h 86% · 周 83%`），按剩余百分比自动变色。
+- **分组详情与即时刷新**：后端 `/quota` 接口带 `120s` 缓存与启动预热；点击胶囊可展开完整模型分组额度及重置倒计时，支持一键刷新。
+
+### 4. 手机传图、多窗口切换与代码 Diff 审阅
 - **多工作区窗口切换（`/targets` & `/switch-target`）**：电脑同时打开多个 Antigravity 桌面窗口时，手机端点击窗口胶囊即可一键切换监听目标。
 - **手机端压缩传图（`/upload-image`）**：相册选图后在前端 Canvas 自动压缩，再经由 CDP `DOM.setFileInputFiles` 直接注入桌面端输入框；若桌面端仍在生成会提前拦截，避免残留空附件。
 - **Git 改动审阅（`/git-status` & `/git-diff`）**：手机端直接查看当前工作区所在分支、未提交文件数量及红绿高亮的逐行 Diff；支持 `execFile` 参数隔离与路径遍历校验。
-- **完成与审批提醒**：支持开启声音提示、手机震动与浏览器通知，长任务结束或出现需要人工确认的操作时即时提醒。
 
-### 4. 安卓软键盘与防崩溃深度优化
-- **键盘弹出不遮挡、不抖动**：启用 `interactive-widget=resizes-content`，结合 `visualViewport` 动态锁定视口与紧凑模式，点击对话区域自动收起输入法，彻底解决安卓浏览器顶飞输入框问题。
-- **增量 DOM 补丁与低内存运行**：用 `patchChatHtml` 增量更新替代整树重绘；清理十余处高显存消耗的 `backdrop-filter` 模糊层；服务端基于 `htmlHash` 仅在变化时下发更新（轮询间隔 `1500ms`），显著降低手机 WebView 闪退率。
+### 5. 安卓软键盘与 60fps 流畅度深度优化
+- **键盘弹出不遮挡、不抖动**：启用 `interactive-widget=resizes-content`，结合 `visualViewport` 动态锁定视口与紧凑模式，点击对话区域自动收起输入法。
+- **增量 DOM 补丁与防假死心跳**：`patchChatHtml` 深度增量更新（自动保留展开状态）+ `320ms` 节流合并渲染 + WebSocket 12s 心跳超时自动重连，显著降低手机 WebView 闪退率并保证拖动、滚动零卡顿。
 - **独立回看历史消息**：区分脚本自动滚底与手动上滑回看，不再出现强行抢滚动条的情况。
 
 ---

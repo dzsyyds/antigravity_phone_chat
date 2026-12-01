@@ -72,6 +72,125 @@ function broadcastWss(payload) {
     });
 }
 
+// --- Gemini Pet Local Bridge (SSE + Sprite/Headpat Proxy, Silent Fallback) ---
+const GEMINI_PET_HUB_HOST = '127.0.0.1';
+const GEMINI_PET_HUB_PORT = 47921;
+let lastPetState = { connected: false };
+let petSseReq = null;
+let petSseReconnectTimer = null;
+let petSseRetryMs = 3000;
+let petSseStopped = false;
+
+function readGeminiPetToken() {
+    try {
+        const homeDir = process.env.USERPROFILE || os.homedir();
+        const tokenPath = join(homeDir, '.gemini', 'antigravity', 'plugin_data', 'gemini-pet', 'hub.token');
+        if (fs.existsSync(tokenPath)) {
+            return fs.readFileSync(tokenPath, 'utf8').trim();
+        }
+    } catch (e) {}
+    return '';
+}
+
+function broadcastPetOfflineIfNeeded() {
+    if (lastPetState && lastPetState.connected) {
+        lastPetState = { connected: false };
+        broadcastWss({ type: 'pet_state', data: lastPetState });
+    }
+}
+
+function schedulePetSseReconnect() {
+    if (petSseStopped || petSseReconnectTimer) return;
+    const waitMs = petSseRetryMs;
+    petSseRetryMs = Math.min(30000, petSseRetryMs * 2);
+    petSseReconnectTimer = setTimeout(() => {
+        petSseReconnectTimer = null;
+        connectPetSseBridge();
+    }, waitMs);
+}
+
+function connectPetSseBridge() {
+    if (petSseStopped) return;
+    if (petSseReq) {
+        try { petSseReq.destroy(); } catch (e) {}
+        petSseReq = null;
+    }
+    const token = readGeminiPetToken();
+    const headers = { Accept: 'text/event-stream' };
+    if (token) headers['X-Gemini-Pet-Token'] = token;
+
+    let sseBuffer = '';
+    const req = http.request({
+        hostname: GEMINI_PET_HUB_HOST,
+        port: GEMINI_PET_HUB_PORT,
+        path: '/bridge/events',
+        method: 'GET',
+        headers
+    }, (res) => {
+        if (res.statusCode !== 200) {
+            res.resume();
+            broadcastPetOfflineIfNeeded();
+            petSseReq = null;
+            schedulePetSseReconnect();
+            return;
+        }
+        petSseRetryMs = 3000;
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+            sseBuffer += chunk;
+            const blocks = sseBuffer.split(/\r?\n\r?\n/);
+            sseBuffer = blocks.pop() || '';
+            for (const block of blocks) {
+                if (!block || block.startsWith(':')) continue;
+                let eventName = 'message';
+                const dataLines = [];
+                for (const line of block.split(/\r?\n/)) {
+                    if (line.startsWith('event:')) eventName = line.slice(6).trim();
+                    else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+                }
+                if (dataLines.length === 0) continue;
+                if (eventName === 'snapshot' || eventName === 'message') {
+                    try {
+                        const parsed = JSON.parse(dataLines.join('\n'));
+                        if (parsed && typeof parsed === 'object') {
+                            lastPetState = { connected: true, ...parsed };
+                            broadcastWss({ type: 'pet_state', data: lastPetState });
+                        }
+                    } catch (e) {}
+                }
+            }
+        });
+        res.on('end', () => {
+            petSseReq = null;
+            broadcastPetOfflineIfNeeded();
+            schedulePetSseReconnect();
+        });
+        res.on('error', () => {
+            petSseReq = null;
+            broadcastPetOfflineIfNeeded();
+            schedulePetSseReconnect();
+        });
+    });
+
+    req.on('error', () => {
+        petSseReq = null;
+        broadcastPetOfflineIfNeeded();
+        schedulePetSseReconnect();
+    });
+    req.end();
+    petSseReq = req;
+}
+
+function stopPetSseBridge() {
+    petSseStopped = true;
+    clearTimeout(petSseReconnectTimer);
+    petSseReconnectTimer = null;
+    if (petSseReq) {
+        try { petSseReq.destroy(); } catch (e) {}
+        petSseReq = null;
+    }
+}
+
 function getTunnelUrlsSnapshot() {
     const statePath = join(__dirname, 'tunnel_state.json');
     const localUrl = `http://${getLocalIP()}:${SERVER_PORT}`;
@@ -623,7 +742,60 @@ async function captureSnapshot(cdp) {
                 } catch(e) {}
             }
         } catch(e) {}
-        
+
+        // Collapse desktop bottom scroll-spacer divs (e.g. style="height: 360px") so mobile doesn't show a giant blank void
+        try {
+            const rootTarget = clone.querySelector('[data-quotable-root="true"]') || clone;
+            Array.from(rootTarget.children).forEach(child => {
+                if (child.tagName === 'DIV' && child.children.length === 0 && !(child.textContent || '').trim()) {
+                    const h = child.style?.height || '';
+                    const px = parseInt(h, 10);
+                    if (!Number.isNaN(px) && px > 24) {
+                        child.style.height = '12px';
+                    }
+                }
+            });
+        } catch (e) {}
+
+        // Detect live busy state & inject active step summary scoped ONLY to the latest agent turn
+        let liveIsBusy = false;
+        try {
+            const cancelBtn = document.querySelector('[data-testid="input-cancel-button"], button[aria-label*="取消"], [data-tooltip-id="input-send-button-cancel-tooltip"]');
+            liveIsBusy = !!(cancelBtn && cancelBtn.offsetParent !== null);
+            if (liveIsBusy) {
+                const responses = Array.from(clone.querySelectorAll('[data-testid="agent-response"]'));
+                const latestResp = responses.length > 0 ? responses[responses.length - 1] : null;
+                let activeText = '';
+                if (latestResp) {
+                    const candidates = Array.from(latestResp.querySelectorAll('[data-testid="tool-group-collapsible"], [data-testid="worked-for-collapsible"]:not(.hidden), [data-testid="turn-cards-container"] li, [data-testid="turn-cards-container"] [role="listitem"], .animate-shimmer-text'));
+                    for (let i = candidates.length - 1; i >= 0; i--) {
+                        const el = candidates[i];
+                        if (el.classList?.contains('hidden')) continue;
+                        const elapsedEl = el.querySelector?.('[data-testid="tool-group-elapsed"]');
+                        const elapsedTxt = elapsedEl ? (elapsedEl.textContent || '').trim() : '';
+                        let mainTxt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                        if (elapsedTxt && mainTxt.endsWith(elapsedTxt)) {
+                            mainTxt = mainTxt.slice(0, -elapsedTxt.length).trim();
+                        }
+                        if (!mainTxt) continue;
+                        activeText = elapsedTxt ? (mainTxt.slice(0, 72) + ' · ' + elapsedTxt) : mainTxt.slice(0, 84);
+                        break;
+                    }
+                }
+                const mountTarget = latestResp || clone.querySelector('[data-quotable-root="true"]') || clone;
+                const livePill = document.createElement('div');
+                livePill.setAttribute('data-ag-live-summary', 'true');
+                livePill.className = 'ag-live-progress-pill';
+                const dot = document.createElement('span');
+                dot.className = 'ag-live-dot';
+                const label = document.createElement('span');
+                label.textContent = activeText ? ('正在执行 · ' + activeText) : '正在思考与生成中…';
+                livePill.appendChild(dot);
+                livePill.appendChild(label);
+                mountTarget.appendChild(livePill);
+            }
+        } catch (e) {}
+
         const html = clone.outerHTML;
         
         const rules = [];
@@ -644,6 +816,7 @@ async function captureSnapshot(cdp) {
         return {
             html: html,
             css: allCSS,
+            isBusy: liveIsBusy,
             backgroundColor: cascadeStyles.backgroundColor,
             color: cascadeStyles.color,
             fontFamily: cascadeStyles.fontFamily,
@@ -1656,11 +1829,17 @@ async function getAppState(cdp) {
             if (txt) state.mode = txt;
         }
 
-        // 2. Get Model from model selector trigger
+        // 2. Get Model & Thinking Level from model selector trigger
         const modelBtn = document.querySelector('[data-testid="model-selector-trigger"], button[aria-label*="Select model"]');
         if (modelBtn) {
             const txt = (modelBtn.innerText || '').trim();
-            if (txt) state.model = txt;
+            if (txt) {
+                state.model = txt;
+                const thinkMatch = txt.match(/\\b(Extra\\s*High|Minimal|Low|Medium|High|Max|Off)\\s*$/i);
+                if (thinkMatch) {
+                    state.thinkingLevel = thinkMatch[1].replace(/\\s+/g, ' ');
+                }
+            }
         }
 
         // 3. Detect if Agent is actively generating/executing
@@ -1835,6 +2014,216 @@ async function getAvailableModels(cdp, forceRefresh = false) {
             } catch (e) { }
         }
         return { error: lastErr || '获取可用模型列表失败' };
+    } finally {
+        isUiMenuBusy = false;
+    }
+}
+
+// Get Thinking / Reasoning Effort Levels for the active model
+async function getThinkingLevels(cdp) {
+    if (isUiMenuBusy) {
+        return { error: '桌面端菜单正在读取中，请稍后再试' };
+    }
+    isUiMenuBusy = true;
+    try {
+        const EXP = `(async () => {
+            const closeAllMenus = () => {
+                try {
+                    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+                    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+                } catch (e) {}
+            };
+            try {
+                const trigger = document.querySelector('[data-testid="model-selector-trigger"], button[aria-label*="Select model"]');
+                if (!trigger) return { error: '未找到桌面端模型选择按钮' };
+                const aria = trigger.getAttribute('aria-label') || '';
+                if (trigger.disabled || /cannot be changed while the agent is running/i.test(aria)) {
+                    return { error: '智能体正在生成中，暂时无法读取或切换思考等级' };
+                }
+
+                const currentModel = (trigger.innerText || '').trim();
+                const levelMatch = currentModel.match(/\\b(Extra\\s*High|Minimal|Low|Medium|High|Max|Off)\\s*$/i);
+                let currentLevel = levelMatch ? levelMatch[1].replace(/\\s+/g, ' ') : '';
+
+                trigger.click();
+                await new Promise(r => setTimeout(r, 350));
+
+                const panel = document.querySelector('[data-testid="model-selector-panel"]') || document.querySelector('.agy-overlay[role="menu"], [role="menu"]');
+                if (!panel) return { error: '未能打开桌面端模型菜单' };
+
+                const effortValueEl = panel.querySelector('[data-ces-effort-row="true"] .ces-ag-effort-value');
+                if (!currentLevel && effortValueEl) {
+                    currentLevel = (effortValueEl.innerText || '').trim();
+                }
+
+                let selectedItem = panel.querySelector('[data-ces-model-selected="true"]');
+                if (!selectedItem) {
+                    const items = Array.from(panel.querySelectorAll('.agy-overlay-item, [role="menuitem"]'));
+                    selectedItem = items.find(el => {
+                        const nameEl = el.querySelector('[data-testid="model-selector-effort-group"]');
+                        const baseName = (nameEl?.innerText || el.innerText || '').trim();
+                        return baseName && currentModel.toLowerCase().includes(baseName.toLowerCase());
+                    });
+                }
+
+                const levels = [];
+                if (selectedItem) {
+                    selectedItem.focus();
+                    selectedItem.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+                    selectedItem.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+                    selectedItem.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+                    await new Promise(r => setTimeout(r, 350));
+
+                    const menus = Array.from(document.querySelectorAll('.agy-overlay[role="menu"], [role="menu"]'));
+                    const subMenu = menus.find(m => m !== panel && !m.contains(panel) && !m.querySelector('[data-testid="model-selector-effort-group"]'));
+                    if (subMenu) {
+                        const subItems = Array.from(subMenu.querySelectorAll('.agy-overlay-item, [role="menuitem"]'));
+                        for (const item of subItems) {
+                            const txt = (item.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean)[0] || '';
+                            if (!txt) continue;
+                            const disabled = item.hasAttribute('data-disabled') || item.getAttribute('aria-disabled') === 'true';
+                            const active = currentLevel ? txt.toLowerCase() === currentLevel.toLowerCase() : (item.getAttribute('aria-checked') === 'true');
+                            levels.push({ name: txt, badge: active ? '当前' : '', disabled, active });
+                        }
+                    }
+                }
+
+                closeAllMenus();
+                return { success: true, currentModel, currentLevel, levels };
+            } catch (err) {
+                closeAllMenus();
+                return { error: err.toString() };
+            }
+        })()`;
+
+        let lastErr = '';
+        for (const ctx of cdp.contexts) {
+            try {
+                const res = await cdp.call("Runtime.evaluate", {
+                    expression: EXP,
+                    returnByValue: true,
+                    awaitPromise: true,
+                    contextId: ctx.id
+                });
+                const val = res.result?.value;
+                if (val && val.success) return val;
+                if (val?.error) lastErr = val.error;
+            } catch (e) { }
+        }
+        return { error: lastErr || '获取思考等级列表失败' };
+    } finally {
+        isUiMenuBusy = false;
+    }
+}
+
+// Set Thinking / Reasoning Effort Level for the active model
+async function setThinkingLevel(cdp, level) {
+    const requested = String(level || '').trim();
+    if (!requested) return { error: '缺少思考等级参数' };
+    if (isUiMenuBusy) {
+        return { error: '桌面端菜单正在操作中，请稍后再试' };
+    }
+    isUiMenuBusy = true;
+    try {
+        const safeLevel = JSON.stringify(requested);
+        const EXP = `(async () => {
+            const closeAllMenus = () => {
+                try {
+                    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+                    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+                } catch (e) {}
+            };
+            try {
+                const trigger = document.querySelector('[data-testid="model-selector-trigger"], button[aria-label*="Select model"]');
+                if (!trigger) return { error: '未找到桌面端模型选择按钮' };
+                const aria = trigger.getAttribute('aria-label') || '';
+                if (trigger.disabled || /cannot be changed while the agent is running/i.test(aria)) {
+                    return { error: '智能体正在生成中，暂时无法切换思考等级' };
+                }
+
+                const requested = ${safeLevel};
+                const currentModel = (trigger.innerText || '').trim();
+                const levelMatch = currentModel.match(/\\b(Extra\\s*High|Minimal|Low|Medium|High|Max|Off)\\s*$/i);
+                const curLevel = levelMatch ? levelMatch[1].replace(/\\s+/g, ' ') : '';
+                if (curLevel && curLevel.toLowerCase() === requested.toLowerCase()) {
+                    return { success: true, alreadySet: true, level: curLevel };
+                }
+
+                trigger.click();
+                await new Promise(r => setTimeout(r, 350));
+
+                const panel = document.querySelector('[data-testid="model-selector-panel"]') || document.querySelector('.agy-overlay[role="menu"], [role="menu"]');
+                if (!panel) return { error: '未能打开桌面端模型菜单' };
+
+                let selectedItem = panel.querySelector('[data-ces-model-selected="true"]');
+                if (!selectedItem) {
+                    const items = Array.from(panel.querySelectorAll('.agy-overlay-item, [role="menuitem"]'));
+                    selectedItem = items.find(el => {
+                        const nameEl = el.querySelector('[data-testid="model-selector-effort-group"]');
+                        const baseName = (nameEl?.innerText || el.innerText || '').trim();
+                        return baseName && currentModel.toLowerCase().includes(baseName.toLowerCase());
+                    });
+                }
+                if (!selectedItem) {
+                    closeAllMenus();
+                    return { error: '未定位到当前选中模型' };
+                }
+
+                selectedItem.focus();
+                selectedItem.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+                selectedItem.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+                selectedItem.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+                await new Promise(r => setTimeout(r, 350));
+
+                const menus = Array.from(document.querySelectorAll('.agy-overlay[role="menu"], [role="menu"]'));
+                const subMenu = menus.find(m => m !== panel && !m.contains(panel) && !m.querySelector('[data-testid="model-selector-effort-group"]'));
+                if (!subMenu) {
+                    closeAllMenus();
+                    return { error: '当前模型未提供独立的思考等级子菜单' };
+                }
+
+                const subItems = Array.from(subMenu.querySelectorAll('.agy-overlay-item, [role="menuitem"]'));
+                const target = subItems.find(el => {
+                    const txt = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean)[0] || '';
+                    return txt.toLowerCase() === requested.toLowerCase();
+                });
+
+                if (target) {
+                    target.scrollIntoView({ block: 'center' });
+                    target.click();
+                    await new Promise(r => setTimeout(r, 220));
+                    closeAllMenus();
+                    return { success: true, switchedTo: requested };
+                }
+
+                const avail = subItems.map(i => (i.innerText || '').trim()).filter(Boolean).join(' | ');
+                closeAllMenus();
+                return { error: '未找到目标思考等级: ' + requested + (avail ? ' (可用: ' + avail + ')' : '') };
+            } catch (err) {
+                closeAllMenus();
+                return { error: err.toString() };
+            }
+        })()`;
+
+        let lastErr = '';
+        for (const ctx of cdp.contexts) {
+            try {
+                const res = await cdp.call("Runtime.evaluate", {
+                    expression: EXP,
+                    returnByValue: true,
+                    awaitPromise: true,
+                    contextId: ctx.id
+                });
+                const val = res.result?.value;
+                if (val && val.success) {
+                    cachedModels = null;
+                    cachedModelsAt = 0;
+                    return val;
+                }
+                if (val?.error) lastErr = val.error;
+            } catch (e) { }
+        }
+        return { error: lastErr || '切换思考等级失败' };
     } finally {
         isUiMenuBusy = false;
     }
@@ -2095,6 +2484,10 @@ async function startPolling(wss) {
             const snapshot = await captureSnapshot(cdpConnection);
             if (snapshot && !snapshot.error) {
                 zeroContextCount = 0;
+                if (typeof snapshot.isBusy === 'boolean') {
+                    lastKnownBusy = snapshot.isBusy;
+                    setAutoBusyKeepAwake(lastKnownBusy);
+                }
                 const hash = hashString(snapshot.html);
                 const cssHash = snapshot.css ? hashString(snapshot.css) : cachedCSSHash;
                 cachedCSSHash = cssHash;
@@ -2202,9 +2595,9 @@ async function startPolling(wss) {
         }
 
         const sinceChange = Date.now() - lastChangeAt;
-        const nextDelay = (lastKnownBusy || sinceChange < 15000)
-            ? 800
-            : (sinceChange < 30000 ? POLL_INTERVAL : 3500);
+        const nextDelay = lastKnownBusy
+            ? 420
+            : (sinceChange < 15000 ? 600 : (sinceChange < 30000 ? POLL_INTERVAL : 3500));
         setTimeout(poll, nextDelay);
     };
 
@@ -2476,6 +2869,21 @@ async function createServer() {
         const { model } = req.body;
         if (!cdpConnection) return res.status(503).json({ error: 'CDP disconnected' });
         const result = await setModel(cdpConnection, model);
+        res.json(result);
+    });
+
+    // Get Thinking / Reasoning Effort Levels
+    app.get('/thinking-levels', async (req, res) => {
+        if (!cdpConnection) return res.status(503).json({ error: 'CDP disconnected' });
+        const result = await getThinkingLevels(cdpConnection);
+        res.json(result);
+    });
+
+    // Set Thinking / Reasoning Effort Level
+    app.post('/set-thinking', async (req, res) => {
+        const { level } = req.body || {};
+        if (!cdpConnection) return res.status(503).json({ error: 'CDP disconnected' });
+        const result = await setThinkingLevel(cdpConnection, level);
         res.json(result);
     });
 
@@ -2789,6 +3197,9 @@ async function createServer() {
         }
 
         console.log('📱 Client connected (Authenticated)');
+        if (lastPetState && lastPetState.connected && ws.readyState === WebSocket.OPEN) {
+            try { ws.send(JSON.stringify({ type: 'pet_state', data: lastPetState })); } catch (e) {}
+        }
 
         const keepAlive = setInterval(() => {
             if (ws.readyState === WebSocket.OPEN) {
@@ -3929,6 +4340,82 @@ async function main() {
             }
         });
 
+        // Gemini Pet Local Bridge Proxies
+        app.get('/pet-state', (req, res) => {
+            res.json(lastPetState || { connected: false });
+        });
+
+        app.get(/^\/pet-sprite\/(.+)$/, (req, res) => {
+            const rawRel = String(req.params[0] || '').replace(/\\/g, '/').replace(/^\/+/, '');
+            if (!rawRel || rawRel.includes('..') || !/^[a-zA-Z0-9_\/.\-]+$/.test(rawRel)) {
+                return res.status(400).end();
+            }
+            const token = readGeminiPetToken();
+            const headers = {};
+            if (token) headers['X-Gemini-Pet-Token'] = token;
+            const proxyReq = http.request({
+                hostname: GEMINI_PET_HUB_HOST,
+                port: GEMINI_PET_HUB_PORT,
+                path: '/sprites/' + rawRel,
+                method: 'GET',
+                headers,
+                timeout: 2000
+            }, (proxyRes) => {
+                if (proxyRes.statusCode !== 200) {
+                    proxyRes.resume();
+                    return res.status(proxyRes.statusCode || 404).end();
+                }
+                res.setHeader('Content-Type', proxyRes.headers['content-type'] || 'image/webp');
+                res.setHeader('Cache-Control', proxyRes.headers['cache-control'] || 'public, max-age=86400');
+                proxyRes.pipe(res);
+            });
+            proxyReq.on('timeout', () => {
+                proxyReq.destroy();
+                if (!res.headersSent) res.status(504).end();
+            });
+            proxyReq.on('error', () => {
+                if (!res.headersSent) res.status(503).end();
+            });
+            proxyReq.end();
+        });
+
+        app.post('/pet-headpat', (req, res) => {
+            const token = readGeminiPetToken();
+            const headers = { 'Content-Type': 'application/json' };
+            if (token) headers['X-Gemini-Pet-Token'] = token;
+            const proxyReq = http.request({
+                hostname: GEMINI_PET_HUB_HOST,
+                port: GEMINI_PET_HUB_PORT,
+                path: '/headpat',
+                method: 'POST',
+                headers,
+                timeout: 1500
+            }, (proxyRes) => {
+                let raw = '';
+                proxyRes.setEncoding('utf8');
+                proxyRes.on('data', (c) => { raw += c; });
+                proxyRes.on('end', () => {
+                    if (proxyRes.statusCode !== 200) {
+                        return res.status(502).json({ success: false, offline: true });
+                    }
+                    try {
+                        const parsed = JSON.parse(raw || '{}');
+                        return res.json({ success: true, state: parsed });
+                    } catch (e) {
+                        return res.json({ success: true });
+                    }
+                });
+            });
+            proxyReq.on('timeout', () => {
+                proxyReq.destroy();
+                if (!res.headersSent) res.status(504).json({ success: false, offline: true });
+            });
+            proxyReq.on('error', () => {
+                if (!res.headersSent) res.status(503).json({ success: false, offline: true });
+            });
+            proxyReq.end('{}');
+        });
+
         // Kill any existing process on the port before starting
         await killPortProcess(SERVER_PORT);
 
@@ -3941,11 +4428,13 @@ async function main() {
             if (hasSSL) {
                 console.log(`💡 First time on phone? Accept the security warning to proceed.`);
             }
+            connectPetSseBridge();
         });
 
         // Graceful shutdown handlers
         const gracefulShutdown = (signal) => {
             console.log(`\n🛑 Received ${signal}. Shutting down gracefully...`);
+            stopPetSseBridge();
             stopKeepAwake();
             wss.close(() => {
                 console.log('   WebSocket server closed');
